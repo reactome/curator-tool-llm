@@ -80,6 +80,8 @@ Other: `dense_retrieval/` is an experimental embedding investigation; `abstract_
 
 ## Conventions and gotchas
 
+- Release notes live in `docs/CHANGELOG.md` (newest first, dated; written for curators and whoever deploys, with upgrade notes: new settings, model roles, external services, what older annotations need). Add to it with each deploy.
+
 - Dependency injection through ports; add new external access as a port + adapter + fake, not by importing clients in services.
 - Gitignored local data: `data/` caches (`snapshots`, `uploads`, `fulltext_*`), `results/`, `logs/`, `.env`, `resources/interactions/`.
 - Related repos (same workspace): curator-tool-frontend (Angular UI), curator-tool-ws (Java; auth verify, gk_central reads/commit).
