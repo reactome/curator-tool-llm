@@ -52,7 +52,7 @@ def build_app():
     origins = [o.strip() for o in os.getenv('CORS_ORIGINS', 'http://localhost:4200').split(',') if o.strip()]
     return create_app(WsAuthProvider(os.getenv('WS_BASE_URL', 'http://localhost:9090')),
                       store, InProcessJobRunner(), pipeline,
-                      resolver_factory=lambda: Resolver(lookup, uniprot, ols), events=lookup,
+                      resolver_factory=lambda: Resolver(lookup, uniprot, ols), events=inner.events,
                       upload_dir=os.getenv('UPLOAD_DIR', os.path.join(ROOT, 'data', 'uploads')),
                       cors_origins=origins, chat_model=AnthropicChatModel(),
                       qa_model=AnthropicChatModel(role='qa'), max_papers=int(os.getenv('MAX_PAPERS', '10')),

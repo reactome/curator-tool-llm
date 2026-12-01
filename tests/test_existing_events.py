@@ -1,16 +1,68 @@
-import os
+"""Does Reactome already have this reaction? Compared by Reactome's defining attributes (from curator-tool-ws), against a
+small fake Reactome graph."""
+from curator_llm.models.reactome import (CatalystSpec, ComplexSpec, DefinedSetSpec, EwasSpec, ExistingRef,
+                                         ModifiedResidueSpec, ReactionSpec, ReactomeDraft, SimpleEntitySpec)
+from curator_llm.ports.events import AttrDef, EventRow, InstanceNode
+from curator_llm.services.existing_events import find_existing
 
-import pytest
+R = lambda *names: [AttrDef(n, 'all', True) for n in names]
+V = lambda *names: [AttrDef(n, 'all', False) for n in names]
+# as curator-tool-ws defines them (curation_schema_attributes.json)
+DEFS = {'Reaction': R('catalystActivity', 'output', 'input', 'entityFunctionalStatus'),
+        'BlackBoxEvent': R('output', 'input', 'entityFunctionalStatus'),
+        'CatalystActivity': R('activity', 'physicalEntity', 'activeUnit'),
+        'Complex': R('hasComponent', 'cellType'), 'DefinedSet': R('hasMember', 'cellType'),
+        'EntityWithAccessionedSequence': R('compartment', 'hasModifiedResidue', 'referenceEntity', 'cellType')
+        + V('startCoordinate', 'endCoordinate'),
+        'SimpleEntity': R('referenceEntity', 'cellType', 'species', 'compartment'),
+        'ModifiedResidue': V('coordinate') + R('psiMod', 'referenceSequence'),
+        'ReferenceGeneProduct': V('identifier') + R('species', 'referenceDatabase')}
 
-from curator_llm.models.reactome import (CatalystSpec, ComplexSpec, DefinedSetSpec, EwasSpec, ReactionSpec,
-                                         ReactomeDraft, SimpleEntitySpec)
-from curator_llm.ports.events import EventRow
-from curator_llm.services.existing_events import find_existing, reaction_accessions
+
+def N(i, cls, name='', ident='', values=None, **refs):
+    return InstanceNode(i, cls, name or cls, '', ident, values or {},
+                        {k: [(t, 1) if isinstance(t, int) else t for t in v] for k, v in refs.items()})
+
+
+CYTOSOL, MOM = 70101, 7
+REACTOME = {
+    CYTOSOL: N(CYTOSOL, 'Compartment', 'cytosol'), MOM: N(MOM, 'Compartment', 'mitochondrial outer membrane'),
+    100: N(100, 'ReferenceGeneProduct', 'UniProt:P0CG47 UBB', 'P0CG47'),
+    101: N(101, 'ReferenceGeneProduct', 'UniProt:Q9BXM7 PINK1', 'Q9BXM7'),
+    102: N(102, 'ReferenceGeneProduct', 'UniProt:O60260 PRKN', 'O60260'),
+    103: N(103, 'ReferenceGeneProduct', 'UniProt:X1 OTHER', 'X1'),
+    110: N(110, 'EntityWithAccessionedSequence', 'UB', referenceEntity=[100]),
+    111: N(111, 'EntityWithAccessionedSequence', 'PINK1', referenceEntity=[101], values={'startCoordinate': [1]}),
+    112: N(112, 'EntityWithAccessionedSequence', 'UB [mitochondrial outer membrane]', referenceEntity=[100], compartment=[MOM]),
+    113: N(113, 'EntityWithAccessionedSequence', 'PRKN', referenceEntity=[102]),
+    114: N(114, 'EntityWithAccessionedSequence', 'OTHER', referenceEntity=[103]),
+    120: N(120, 'SimpleEntity', 'ATP'),
+    130: N(130, 'CatalystActivity', 'activity of PINK1', physicalEntity=[111]),
+    150: N(150, 'Disease', 'Parkinson disease'),
+    # PINK1 phosphorylates ubiquitin, as the draft below has it
+    9834945: N(9834945, 'Reaction', 'PINK1 phosphorylates Ub', input=[110, 120], output=[110], catalystActivity=[130]),
+    # the same, with ubiquitin on the mitochondrial outer membrane
+    9834946: N(9834946, 'Reaction', 'PINK1 phosphorylates Ub on the MOM', input=[112, 120], output=[112], catalystActivity=[130]),
+    # the same molecules, a disease variant
+    9834947: N(9834947, 'Reaction', 'PINK1 variant phosphorylates Ub', input=[110, 120], output=[110], catalystActivity=[130],
+               entityFunctionalStatus=[150]),
+    # ATP twice (a stoichiometry of 2 in the graph)
+    9834948: N(9834948, 'Reaction', 'PINK1 phosphorylates Ub with 2 ATP', input=[110, (120, 2)], output=[110], catalystActivity=[130]),
+    # bindings that share one input and nothing else
+    200: N(200, 'Complex', 'PRKN:OTHER', hasComponent=[113, 114]),
+    9000: N(9000, 'Reaction', 'PRKN binds OTHER', input=[113, 114], output=[200]),
+    201: N(201, 'DefinedSet', 'PRKN/OTHER', hasMember=[113, 114]),
+    202: N(202, 'Complex', 'UB:PRKN/OTHER', hasComponent=[110, 201]),
+    9001: N(9001, 'Reaction', 'UB binds PRKN/OTHER', input=[110, 201], output=[202]),
+}
+row = lambda i, cls='Reaction': EventRow(i, REACTOME[i].display_name, f'R-HSA-{i}', cls)
+EXISTING = row(9834945)
 
 
 class FakeEvents:
-    def __init__(self, citing=(), candidates=(), fail=False):
+    def __init__(self, citing=(), candidates=(), fail=False, nodes=None, defs=None, defs_fail=False):
         self.citing, self.candidates, self.fail, self.calls = list(citing), list(candidates), fail, []
+        self.nodes, self.defs, self.defs_fail = dict(nodes or REACTOME), dict(defs or DEFS), defs_fail
 
     def events_citing(self, pmid):
         if self.fail:
@@ -21,167 +73,147 @@ class FakeEvents:
         self.calls.append((cats, accs))
         return self.candidates
 
+    def events_with_participants(self, ids, limit=50):
+        return []
 
-def draft():
+    def instance_nodes(self, ids, attributes):
+        return {i: self.nodes[i] for i in ids if i in self.nodes}
+
+    def defining(self, cls):
+        if self.defs_fail:
+            raise ConnectionError('ws down')
+        return self.defs.get(cls, [])
+
+
+def draft(**kw):
     d = ReactomeDraft()
-    d.participants = {
-        'pink1': EwasSpec(key='pink1', name='PINK1', uniprot='Q9BXM7'), 'ub': EwasSpec(key='ub', name='UB', uniprot='P0CG47'),
-        'pub': EwasSpec(key='pub', name='UB', uniprot='P0CG47'), 'atp': SimpleEntitySpec(key='atp', name='ATP'),
-        'prkn': EwasSpec(key='prkn', name='PRKN', uniprot='O60260'), 'x': EwasSpec(key='x', name='X'),
-        'cx': ComplexSpec(key='cx', name='', components=['prkn', 'pub']),
-        'set': DefinedSetSpec(key='set', name='S', members=['ub', 'x'])}
-    d.reactions = [
-        ReactionSpec(key='r0', name='PINK1 phosphorylates ubiquitin', inputs=['ub', 'atp'], outputs=['pub'],
-                     catalyst=CatalystSpec(entity='pink1')),
-        ReactionSpec(key='r1', name='Parkin binds pUb', inputs=['prkn', 'pub'], outputs=['cx']),
-        ReactionSpec(key='r2', name='mystery', inputs=['x'], outputs=['x'])]
+    d.participants = {'pink1': EwasSpec(key='pink1', name='PINK1', uniprot='Q9BXM7'),
+                      'ub': EwasSpec(key='ub', name='UB', uniprot='P0CG47'),
+                      'atp': SimpleEntitySpec(key='atp', name='ATP'),
+                      'prkn': EwasSpec(key='prkn', name='PRKN', uniprot='O60260')}
+    d.reactions = [ReactionSpec(key='r0', name='PINK1 phosphorylates ubiquitin', inputs=['ub', 'atp'], outputs=['ub'],
+                                catalyst=CatalystSpec(entity='pink1'), **kw)]
     return d
 
 
-EXISTING = EventRow(9834945, 'PINK1 phosphorylates Ub on MOM proteins', 'R-HSA-9834945', 'Reaction',
-                    ['P0CG47'], ['P0CG47'], ['Q9BXM7'])
-MOM = EventRow(7, 'PINK1 phosphorylates Ub on many MOM proteins', 'R-HSA-7', 'Reaction',
-               ['Q8IWA4', 'P21796', 'Q9Y277', 'Q96E29', 'P45880'], ['Q8IWA4', 'P21796', 'Q9Y277', 'Q96E29', 'P45880'], ['Q9BXM7'])
-GENERIC_E3 = EventRow(8, 'Polyubiquitination of substrate', 'R-HSA-8', 'Reaction',
-                      ['P0CG47', 'P0CG48', 'P62987', 'P62979', 'X1'], ['P0CG47', 'P0CG48', 'P62987', 'P62979', 'X1'], ['O60260'])
-OTHER = EventRow(1, 'PINK1 is autophosphorylated', 'R-HSA-1', 'Reaction', ['Q9BXM7'], ['Q9BXM7'], ['Q9BXM7'])
-UNRELATED = EventRow(2, 'Something else', 'R-HSA-2', 'Reaction', ['Z1'], ['Z2'], ['Z3'])
-BINDING = EventRow(3, 'PRKN binds p-S-Ub', 'R-HSA-3', 'BlackBoxEvent', ['O60260', 'P0CG47'], ['O60260', 'P0CG47'], [])
+def test_identical_by_every_defining_attribute_is_the_same_reaction():
+    m, issues = find_existing(draft(), '1', FakeEvents(citing=[EXISTING], candidates=[EXISTING]))
+    assert [(x.db_id, x.level) for x in m] == [(9834945, 'same')] and m[0].cites_pmid and m[0].catalyst_match
+    assert 'every defining attribute matches' in m[0].reasons
+    codes = {i.code for i in issues}
+    assert {'existing_reaction_match', 'paper_already_curated'} <= codes
 
 
-def test_accessions_flatten_complexes_and_sets_and_ignore_small_molecules_and_unresolved():
+def test_a_different_compartment_is_similar_and_says_where():
+    m, issues = find_existing(draft(), None, FakeEvents(candidates=[row(9834946)]))
+    assert m[0].level == 'similar' and m[0].score < 1
+    assert any('differs in compartment (none here, mitochondrial outer membrane in Reactome)' in r for r in m[0].reasons)
+    assert any('catalyst: identical' in r for r in m[0].reasons)
+
+
+def test_a_modified_residue_makes_a_different_instance():
     d = draft()
-    cats, allp = reaction_accessions(d, d.reactions[0])
-    assert cats == {'Q9BXM7'} and allp == {'Q9BXM7', 'P0CG47'}
-    assert reaction_accessions(d, d.reactions[1])[1] == {'O60260', 'P0CG47'}      # complex flattened
-    assert reaction_accessions(d, d.reactions[2])[1] == set()                      # X has no accession
+    d.participants['pub'] = EwasSpec(key='pub', name='UB', uniprot='P0CG47',
+                                     modifications=[ModifiedResidueSpec(psi_mod='MOD:00046', residue='S', coordinate=65)])
+    d.reactions[0].outputs = ['pub']
+    m, _ = find_existing(d, None, FakeEvents(candidates=[EXISTING]))
+    assert m[0].level == 'similar'
+    assert any('outputs: none identical, 1 the same molecules' in r and 'modified residues' in r for r in m[0].reasons)
 
 
-def test_same_requires_catalyst_and_overlap_and_unrelated_events_are_dropped():
-    m, issues = find_existing(draft(), None, FakeEvents(candidates=[EXISTING, OTHER, UNRELATED]))
-    r0 = [x for x in m if x.reaction_key == 'r0']
-    assert r0[0].db_id == 9834945 and r0[0].level == 'same' and r0[0].catalyst_match and r0[0].similarity == 1.0
-    assert all(x.db_id != 2 for x in m)                                            # unrelated filtered out
-    assert [x.level for x in r0][0] == 'same'                                      # best first
-    assert any(i.code == 'existing_reaction_match' and i.severity == 'action' and i.reaction_key == 'r0' for i in issues)
+def test_a_disease_variant_is_not_the_same_reaction():
+    m, _ = find_existing(draft(), None, FakeEvents(candidates=[row(9834947)]))
+    assert m[0].level == 'similar' and m[0].score <= 0.5
+    assert any('disease variant' in r for r in m[0].reasons)
 
 
-def test_citing_the_paper_is_reported_and_helps_the_score():
-    m, issues = find_existing(draft(), '24751536', FakeEvents(citing=[EXISTING, BINDING], candidates=[]))
-    paper = [i for i in issues if i.code == 'paper_already_curated']
-    assert len(paper) == 1 and 'R-HSA-9834945' in paper[0].message and paper[0].severity == 'info'
-    by = {}
-    for x in m:
-        by.setdefault(x.reaction_key, x)                                           # best match per reaction comes first
-    assert by['r0'].cites_pmid and 'cites this paper' in by['r0'].reasons and by['r0'].level == 'same'
-    assert by['r1'].db_id == 3 and by['r1'].level == 'same'                        # no catalyst on either side
-
-
-def test_no_catalyst_search_falls_back_to_participants_and_uncomparable_reactions_say_so():
-    ev = FakeEvents(candidates=[BINDING])
-    m, issues = find_existing(draft(), None, ev)
-    assert ev.calls[1] == ([], ['O60260', 'P0CG47'])                               # r1: participants, no catalyst
-    assert any(i.code == 'existing_check_skipped' and i.reaction_key == 'r2' for i in issues)
-
-
-def test_sharing_only_the_catalyst_is_not_a_match():
-    m, _ = find_existing(draft(), None, FakeEvents(candidates=[OTHER]))               # PINK1 autophosphorylation vs PINK1->Ub
-    assert [x for x in m if x.reaction_key == 'r0'] == []
-
-
-def test_a_reaction_whose_only_accession_is_its_catalyst_matches_on_that():
-    d = ReactomeDraft()
-    d.participants = {'pink1': EwasSpec(key='pink1', name='PINK1', uniprot='Q9BXM7'), 'atp': SimpleEntitySpec(key='atp', name='ATP')}
-    d.reactions = [ReactionSpec(key='r0', name='PINK1 autophosphorylation', inputs=['pink1', 'atp'], outputs=['pink1'],
-                                catalyst=CatalystSpec(entity='pink1'))]
-    m, _ = find_existing(d, None, FakeEvents(candidates=[OTHER]))
-    assert m[0].db_id == 1 and m[0].level == 'same'
-
-
-def test_similar_when_catalyst_matches_and_a_third_of_the_participants_overlap():
+def test_stoichiometry_counts():
     d = draft()
-    d.participants['y'] = EwasSpec(key='y', name='Y', uniprot='Y1')
-    d.participants['z'] = EwasSpec(key='z', name='Z', uniprot='Z1')
-    d.reactions[0].inputs = ['ub', 'y', 'z']
-    partial = EventRow(5, 'PINK1 partly overlaps', 'R-HSA-5', '', ['P0CG47'], [], ['Q9BXM7'])
-    m, _ = find_existing(d, None, FakeEvents(candidates=[partial]))
-    r0 = [x for x in m if x.reaction_key == 'r0']
-    assert r0 and r0[0].level == 'similar' and r0[0].overlap == 0.333 and r0[0].similarity == 0.333
+    m, _ = find_existing(d, None, FakeEvents(candidates=[row(9834948)]))
+    assert m[0].level == 'similar' and any('inputs: 1 of 2 identical' in r or 'only in Reactome: ATP' in r
+                                           for r in m[0].reasons)
+    d.reactions[0].inputs = ['ub', 'atp', 'atp']                                   # two ATP, as Reactome has it
+    m, _ = find_existing(d, None, FakeEvents(candidates=[row(9834948)]))
+    assert m[0].level == 'same'
 
 
-def test_a_big_generic_event_does_not_match_just_because_it_contains_the_draft_accessions():
-    d = draft()                                      # r1 'Parkin binds pUb': PRKN + UB (and no catalyst)
-    d.reactions[0].catalyst = CatalystSpec(entity='prkn')          # r0 now catalysed by Parkin on ubiquitin
-    m, _ = find_existing(d, None, FakeEvents(candidates=[GENERIC_E3]))
-    assert [x for x in m if x.reaction_key == 'r0'] == []          # Parkin + Ub inside a 5-accession generic event: similarity 0.2
+def test_sharing_one_input_and_no_catalyst_is_not_similar_but_a_set_member_counts():
+    d = draft()
+    d.participants['cx'] = ComplexSpec(key='cx', name='PRKN:UB', components=['prkn', 'ub'])
+    d.reactions = [ReactionSpec(key='r1', name='PRKN binds UB', inputs=['prkn', 'ub'], outputs=['cx'])]
+    m, _ = find_existing(d, None, FakeEvents(candidates=[row(9000)]))
+    assert m == []                                    # one shared input, and "no catalyst" on both sides proves nothing
+    m, _ = find_existing(d, None, FakeEvents(candidates=[row(9001)]))
+    assert m and m[0].level == 'similar'              # UB identical, PRKN is a member of Reactome's set PRKN/OTHER
+    assert any('PRKN shares molecules with PRKN/OTHER' in r for r in m[0].reasons)
 
 
-def test_the_curated_paper_event_is_similar_not_same_when_participants_differ():
-    m, issues = find_existing(draft(), '24751536', FakeEvents(citing=[MOM], candidates=[]))
-    r0 = [x for x in m if x.reaction_key == 'r0'][0]
-    assert r0.level == 'similar' and r0.cites_pmid and r0.catalyst_match and r0.similarity == 0.0
-    assert any(i.code == 'existing_reaction_similar' and i.severity == 'info' for i in issues)
+def test_without_the_defining_attributes_nothing_is_compared_but_the_paper_is_still_checked():
+    m, issues = find_existing(draft(), '1', FakeEvents(citing=[EXISTING], candidates=[EXISTING], defs_fail=True))
+    assert m == [] and {i.code for i in issues} == {'paper_already_curated', 'existing_check_unavailable'}
+
+    class NoDefinitions:
+        def events_citing(self, pmid):
+            return [EXISTING]
+    m, issues = find_existing(draft(), '1', NoDefinitions())
+    assert m == [] and any('WS_USERNAME' in i.message for i in issues)
 
 
-def test_lookup_failures_degrade_to_an_issue_and_only_filters_reactions():
+def test_graph_down_is_an_issue_not_an_error():
     m, issues = find_existing(draft(), '1', FakeEvents(fail=True))
-    assert m == [] and issues[0].code == 'existing_check_unavailable' and issues[0].severity == 'warning'
-    ev = FakeEvents(candidates=[EXISTING])
-    m, _ = find_existing(draft(), None, ev, only=['r0'])
-    assert {x.reaction_key for x in m} == {'r0'} and len(ev.calls) == 1
+    assert m == [] and issues[0].code == 'existing_check_unavailable'
 
 
-# ── live: the real graph, the real PINK1 paper ─────────────────────────────
-@pytest.fixture(scope='module')
-def live():
-    import dotenv
-    dotenv.load_dotenv(os.path.join(os.path.dirname(__file__), '..', '.env'))
-    try:
-        from curator_llm.adapters.neo4j_lookup import Neo4jInstanceLookup
-        lk = Neo4jInstanceLookup.from_env()
-        lk.find_by_db_id(48887)
-        return lk
-    except Exception:
-        pytest.skip('Reactome Neo4j graph not reachable')
+def test_an_existing_reaction_is_not_checked_and_only_limits_the_check():
+    d = draft(existing=ExistingRef(db_id=9834945, display_name='x', schema_class='Reaction'))
+    assert find_existing(d, None, FakeEvents(candidates=[EXISTING]))[0] == []
+    assert find_existing(draft(), None, FakeEvents(candidates=[EXISTING]), only=['other'])[0] == []
 
 
-def test_live_graph_finds_the_events_that_already_cite_the_pink1_paper(live):
-    names = {e.display_name for e in live.events_citing('24751536')}
-    assert 'PINK1 phosphorylates Ub on MOM proteins' in names
-    row = next(e for e in live.events_citing('24751536') if e.display_name == 'PINK1 phosphorylates Ub on MOM proteins')
-    assert row.catalysts == ['Q9BXM7'] and row.st_id == 'R-HSA-9834945'
-    cands = {e.display_name for e in live.candidate_events(['Q9BXM7'], ['Q9BXM7'])}
-    assert 'PINK1 is autophosphorylated' in cands and not any(n.lower().startswith('clone of') for n in cands)
-
-
-def test_live_draft_reaction_matches_the_curated_pink1_phosphorylation(live):
+def test_a_mouse_reaction_and_its_inferred_human_reaction_are_both_compared():
+    mmu = {**REACTOME,
+           300: N(300, 'ReferenceGeneProduct', 'UniProt:Q99 Pink1', 'Q99'),
+           301: N(301, 'EntityWithAccessionedSequence', 'Pink1', referenceEntity=[300]),
+           302: N(302, 'CatalystActivity', 'activity of Pink1', physicalEntity=[301]),
+           303: N(303, 'ReferenceGeneProduct', 'UniProt:P62 Ubb', 'P62'),
+           304: N(304, 'EntityWithAccessionedSequence', 'Ubb', referenceEntity=[303]),
+           9100: N(9100, 'Reaction', 'Pink1 phosphorylates Ubb', input=[304, 120], output=[304], catalystActivity=[302])}
     d = ReactomeDraft()
-    d.participants = {'pink1': EwasSpec(key='pink1', name='PINK1', uniprot='Q9BXM7'),
-                      'ub': EwasSpec(key='ub', name='UB', uniprot='P0CG47')}
-    d.reactions = [ReactionSpec(key='r0', name='PINK1 phosphorylates ubiquitin at Ser65', inputs=['ub'], outputs=['ub'],
+    mouse = lambda k, n, acc, human, hacc: EwasSpec(key=k, name=n, uniprot=acc, species='Mus musculus',
+                                                    ortholog=EwasSpec(key=k, name=human, uniprot=hacc))
+    d.participants = {'pink1': mouse('pink1', 'Pink1', 'Q99', 'PINK1', 'Q9BXM7'), 'ub': mouse('ub', 'Ubb', 'P62', 'UB', 'P0CG47'),
+                      'atp': SimpleEntitySpec(key='atp', name='ATP')}
+    d.reactions = [ReactionSpec(key='r0', name='Pink1 phosphorylates Ubb', inputs=['ub', 'atp'], outputs=['ub'],
                                 catalyst=CatalystSpec(entity='pink1'))]
-    m, issues = find_existing(d, '24751536', live)
-    top = m[0]
-    assert top.level in ('same', 'similar') and top.catalyst_match and top.cites_pmid
-    assert any(i.code == 'paper_already_curated' for i in issues)
+    m, issues = find_existing(d, None, FakeEvents(candidates=[EventRow(9100, 'Pink1 phosphorylates Ubb', 'R-MMU-9100', 'Reaction'), EXISTING], nodes=mmu))
+    assert {(x.db_id, x.level) for x in m} == {(9100, 'same'), (9834945, 'same')}
+    human = next(x for x in m if x.db_id == 9834945)
+    assert human.reaction_key == 'r0' and human.reasons[0].startswith('the human reaction inferred from it')
+    assert any(i.message.startswith('The human reaction inferred from "Pink1 phosphorylates Ubb" is already in Reactome')
+               for i in issues)
 
 
-def test_a_reaction_about_genes_or_transcripts_is_skipped_with_a_note_not_matched():
-    d = draft()
-    d.participants['gene'] = EwasSpec(key='gene', name='PINK1 gene', molecule='dna')
-    d.participants['mrna'] = EwasSpec(key='mrna', name='PINK1 mRNA', molecule='rna')
-    d.reactions.append(ReactionSpec(key='r3', name='PINK1 transcription', inputs=['gene'], outputs=['mrna'],
-                                    catalyst=CatalystSpec(entity='pink1')))
-    m, issues = find_existing(d, None, FakeEvents(candidates=[OTHER]))
-    assert not [x for x in m if x.reaction_key == 'r3']
-    skipped = [i for i in issues if i.code == 'existing_check_skipped' and i.reaction_key == 'r3']
-    assert len(skipped) == 1 and skipped[0].severity == 'info' and 'genes or transcripts' in skipped[0].message
+def test_the_defining_attributes_are_read_from_ws_once_per_class():
+    from curator_llm.adapters.ws_schema import WsDefiningAttributes
 
+    class Http:
+        calls = []
 
-def test_matching_on_the_enzyme_alone_is_never_same_when_the_substrates_have_no_accession():
-    d = draft()
-    d.participants['sub'] = SimpleEntitySpec(key='sub', name='substrate')
-    d.reactions = [ReactionSpec(key='r9', name='PINK1 acts', inputs=['sub'], outputs=['sub'], catalyst=CatalystSpec(entity='pink1'))]
-    m, _ = find_existing(d, None, FakeEvents(candidates=[OTHER]))
-    assert m and all(x.level != 'same' for x in m)
-    assert any('only the enzyme could be compared' in r for x in m for r in x.reasons)
+        def get(self, url, timeout=None, headers=None):
+            self.calls.append((url, headers['Authorization']))
+            ref = {'attributeClasses': [{'type': 'x.Compartment', 'valueTypeDatabaseObject': True}]}
+            body = [{'name': 'compartment', 'definingType': 'ALL_DEFINING', 'properties': ref},
+                    {'name': 'startCoordinate', 'definingType': 'ALL_DEFINING', 'properties': {'attributeClasses': [{'type': 'java.lang.Integer'}]}},
+                    {'name': 'name', 'definingType': 'UNDEFINED', 'properties': {}}]
+
+            class Resp:
+                content = b'x'
+                def raise_for_status(self): pass
+                def json(self): return body
+            return Resp()
+    http = Http()
+    ws = WsDefiningAttributes('http://ws', lambda: 'tok', session=http)
+    got = ws.defining('EntityWithAccessionedSequence')
+    assert [(d.name, d.kind, d.reference) for d in got] == [('compartment', 'all', True), ('startCoordinate', 'all', False)]
+    ws.defining('EntityWithAccessionedSequence')
+    assert http.calls == [('http://ws/api/curation/getAttributes/EntityWithAccessionedSequence', 'Bearer tok')]

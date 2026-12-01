@@ -26,8 +26,11 @@ def build_pipeline() -> Tuple[object, object]:
     from curator_llm.services.pipeline_default import DefaultPipeline
     from curator_llm.services.snapshots import SnapshotPipeline, SnapshotStore
 
+    from curator_llm.adapters.reactome_events import build_events
     lookup = Neo4jInstanceLookup.from_env()
-    inner = DefaultPipeline(lookup, RestUniProtClient(), OlsClient(), review=os.getenv('LLM_REVIEW') == '1', events=lookup)
+    # existing reactions are compared by Reactome's defining attributes, read from curator-tool-ws
+    inner = DefaultPipeline(lookup, RestUniProtClient(), OlsClient(), review=os.getenv('LLM_REVIEW') == '1',
+                            events=build_events(lookup))
     store = SnapshotStore(os.getenv('SNAPSHOT_DIR', os.path.join(ROOT, 'data', 'snapshots')))
     # review or research is decided first: the saved-result layer keys on it
     return KindPipeline(SnapshotPipeline(inner, store, os.getenv('SNAPSHOT_MODE', 'record')), PubMedClient()), inner

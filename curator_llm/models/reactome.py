@@ -25,6 +25,16 @@ class ModifiedResidueSpec(BaseModel):
     psi_mod_ref: Optional[ExistingRef] = None  # resolved PSI-MOD instance, if any
 
 
+class CellTypeTerm(BaseModel):
+    """A cell type Reactome has no CellType for, from the Cell Ontology (or UBERON) via OLS: the emitter makes a new
+    CellType of it, with these attributes."""
+    identifier: str                          # "CL:0000540"
+    name: str
+    definition: str = ''
+    synonyms: List[str] = Field(default_factory=list)
+    reference_database: Optional[ExistingRef] = None   # Reactome's ReferenceDatabase "CL" / "UBERON"
+
+
 class _Participant(BaseModel):
     key: str
     name: str
@@ -43,6 +53,13 @@ class _Participant(BaseModel):
     # find it in the paper's text (services/compartments.py)
     aliases: List[str] = Field(default_factory=list)
     existing: Optional[ExistingRef] = None   # set when this exact entity already exists: emit a shell
+    # the cell type(s) the paper shows this molecule's reaction in, in the organism's biology (never a cell line used as
+    # a test system); Reactome's cellType, a DEFINING attribute: a cell-type-specific instance is a different instance
+    # (services/reaction_details.py)
+    cell_types: List[ExistingRef] = Field(default_factory=list)
+    cell_type_terms: List[CellTypeTerm] = Field(default_factory=list)   # ones Reactome lacks: new CellTypes
+    cell_type_name: Optional[str] = None     # as the paper / Cell Ontology names it
+    cell_type_quote: Optional[str] = None
 
     @field_validator('needs_resolution')
     @classmethod
@@ -64,8 +81,12 @@ class EwasSpec(_Participant):
     # a molecule of a model organism (a mouse protein in a mouse study): its human counterpart, resolved like any human
     # entity. The emitter builds the human reaction from it, inferredFrom the model organism's (services/orthology.py).
     ortholog: Optional['EwasSpec'] = None
+    # first and last residue: the whole chain from UniProt's sequence length (source 'uniprot'), or a fragment the
+    # biology makes, from the paper (source 'paper', with the quote)
     start_coordinate: Optional[int] = None
     end_coordinate: Optional[int] = None
+    coordinates_source: Optional[str] = None
+    coordinates_quote: Optional[str] = None
     modifications: List[ModifiedResidueSpec] = Field(default_factory=list)
 
 
@@ -103,12 +124,14 @@ class GoActivity(BaseModel):
 class CatalystSpec(BaseModel):
     entity: str                              # participant key
     activity: Optional[GoActivity] = None
+    active_unit: Optional[str] = None        # the component of the catalyst complex/set that does the work (its key)
 
 
 class RegulationSpec(BaseModel):
     kind: Literal['positive', 'negative', 'requirement']
     regulator: str                           # participant key
     note: Optional[str] = None               # condition-dependent flag for the curator
+    active_unit: Optional[str] = None        # the component of the regulator complex/set that does the work (its key)
 
 
 class ReactionSpec(BaseModel):
@@ -122,6 +145,9 @@ class ReactionSpec(BaseModel):
     compartment: Optional[ExistingRef] = None
     compartments: List[ExistingRef] = Field(default_factory=list)   # every compartment it happens in (its participants')
     summation: str = ''
+    # how the paper showed it ("Shown by co-immunoprecipitation in mouse embryonic fibroblasts treated with ShhN."),
+    # made from the quotes' conditions (services/reaction_details.py); emitted at the end of the summation
+    experimental_context: str = ''
     pmids: List[str] = Field(default_factory=list)
     evidence_ids: List[str] = Field(default_factory=list)
     preceding: List[str] = Field(default_factory=list)   # reaction keys this one follows

@@ -48,6 +48,9 @@ DEFAULTS: Dict[str, ModelSpec] = {
     # services/compartments.py: where the paper places each molecule. Thinking ON (the model's adaptive default): over 3
     # runs it took KSHV from 15 participants placed in different compartments to 0 (PINK1 3 -> 1) for ~30% more cost.
     'compartments': ModelSpec('claude-sonnet-5-5'),
+    # services/reaction_details.py: each reaction's experimental conditions, biological cell type, active units and
+    # fragments, read from its own quotes only (short input, one structured reply per batch)
+    'details':     ModelSpec('claude-sonnet-5-5', thinking=False),
     # --- gene-first pipeline (run_curator.py, LangChain) ---
     'gene':        ModelSpec('claude-sonnet-4-6', temperature=1.0),  # curator, reviewer, QA
     'convert':     ModelSpec('claude-sonnet-4-6', temperature=0.1),  # reaction_to_instances.py

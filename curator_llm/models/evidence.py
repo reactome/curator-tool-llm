@@ -38,6 +38,11 @@ class Evidence(BaseModel):
     supports: List[str] = Field(default_factory=list)
     system: Optional[str] = None                  # in_vitro_recombinant, cellular, cell_free ...
     experimental_species: Optional[str] = None    # keeps ortholog provenance the entity name loses
+    # the experiment's conditions, as the quote states them (services/reaction_details.py): the cells or material used
+    # ("mouse embryonic fibroblasts (MEFs)", "recombinant proteins in vitro"), what was applied, and the method
+    cell_system: Optional[str] = None
+    treatments: List[str] = Field(default_factory=list)
+    assays: List[str] = Field(default_factory=list)
     claim_origin: ClaimOrigin = ClaimOrigin.THIS_PAPER
     cited_reference: Optional[str] = None
     strength: Optional[str] = None                # direct / cellular / cited

@@ -116,7 +116,7 @@ class Emitter:
             members = [self._participant(m) for m in p.members]
             shell = self._add('DefinedSet', self._display(p.name, p), {
                 'name': [p.name], 'hasMember': members, 'compartment': self._compartment(p),
-                **self._container_species(p.members)})
+                'cellType': self._cell_types(p), **self._container_species(p.members)})
         else:
             raise ValueError(f'unsupported participant {key}')
         self._shells[key] = shell
@@ -181,6 +181,26 @@ class Emitter:
         return {'species': [self._shell_of(HUMAN)] if r.species == 'Homo sapiens' else [],
                 'relatedSpecies': [self._shell_of(x) for x in related]}
 
+    def _cell_types(self, p) -> List[dict]:
+        """Existing CellTypes as shells; one Reactome lacks as a new CellType made from its Cell Ontology / UBERON term
+        (once per term)."""
+        out = [self._shell_of(c) for c in p.cell_types]
+        for t in p.cell_type_terms:
+            memo = f'celltype:{t.identifier}'
+            if memo not in self._refs:
+                self._refs[memo] = self._add('CellType', t.name, {
+                    'name': [t.name], 'identifier': t.identifier.split(':')[-1], 'definition': t.definition or None,
+                    'synonym': list(t.synonyms),
+                    'referenceDatabase': self._shell_of(t.reference_database) if t.reference_database else None})
+                self.warnings.append(f'{t.name}: new CellType from {t.identifier}' +
+                                     ('' if t.reference_database else '; set its referenceDatabase'))
+            out.append(self._refs[memo])
+        return out
+
+    def _active_unit(self, key: Optional[str]) -> List[dict]:
+        """The component of a catalyst/regulator complex that does the work (it is emitted as part of the complex)."""
+        return [self._participant(key)] if key and key in self.d.participants else []
+
     def _compartment(self, p) -> List[dict]:
         if p.compartment is not None:
             return [self._shell_of(p.compartment)]
@@ -215,7 +235,8 @@ class Emitter:
             memo = f'uniprot:{p.uniprot}'
             if memo not in self._refs:
                 self._refs[memo] = self._add('ReferenceGeneProduct', f'UniProt:{p.uniprot} {p.name}', {
-                    'identifier': p.uniprot, 'geneName': [p.name], 'species': self._species_of(p)})
+                    'identifier': p.uniprot, 'geneName': [p.name], 'species': self._species_of(p),
+                    'sequenceLength': p.end_coordinate if p.coordinates_source == 'uniprot' else None})
                 self.warnings.append(f'{p.name}: new ReferenceGeneProduct for UniProt:{p.uniprot} - '
                                      f'its referenceDatabase must be set to UniProt by the curator')
             ref = self._refs[memo]
@@ -225,7 +246,7 @@ class Emitter:
         prefix = ''.join(f'{m.short}-{m.residue or ""}{m.coordinate or ""}-' for m in p.modifications)
         return self._add('EntityWithAccessionedSequence', self._display(p.name, p, prefix), {
             'name': [p.name], 'referenceEntity': ref, 'species': self._species_of(p),
-            'compartment': self._compartment(p), 'hasModifiedResidue': mods,
+            'compartment': self._compartment(p), 'hasModifiedResidue': mods, 'cellType': self._cell_types(p),
             'startCoordinate': p.start_coordinate, 'endCoordinate': p.end_coordinate})
 
     def _modified_residue(self, m: ModifiedResidueSpec, ref: Optional[dict]) -> dict:
@@ -252,14 +273,15 @@ class Emitter:
         else:
             self.warnings.append(f'{p.name}: no ChEBI id; referenceEntity left empty')
         return self._add('SimpleEntity', self._display(p.name, p), {
-            'name': [p.name], 'referenceEntity': ref, 'compartment': self._compartment(p)})
+            'name': [p.name], 'referenceEntity': ref, 'compartment': self._compartment(p),
+            'cellType': self._cell_types(p)})
 
     def _complex(self, p: ComplexSpec) -> dict:
         comps = [self._participant(k) for k in p.components]
         name = p.name or ':'.join(c['displayName'] for c in comps)
         return self._add('Complex', self._display(name, p), {
             'name': [name], 'hasComponent': comps, 'compartment': self._compartment(p),
-            **self._container_species(p.components)})
+            'cellType': self._cell_types(p), **self._container_species(p.components)})
 
     # ── reactions ──────────────────────────────────────────────────────────
     def _reaction(self, r: ReactionSpec, key_to_shell: Dict[str, dict]) -> dict:
@@ -287,7 +309,7 @@ class Emitter:
             ent = self._participant(r.catalyst.entity)
             cat = self._add('CatalystActivity',
                             f'{(ga.name if ga and ga.name else "catalytic activity")} of {ent["displayName"]}',
-                            {'physicalEntity': ent, 'activity': act,
+                            {'physicalEntity': ent, 'activity': act, 'activeUnit': self._active_unit(r.catalyst.active_unit),
                              'literatureReference': [self._publication(p) for p in r.pmids]})
             cats.append(cat); claim_ids['catalystActivity'] = cat['dbId']
         regs = []
@@ -295,7 +317,7 @@ class Emitter:
             ent = self._participant(g.regulator)
             summ = self._summation(f'Curator note: {g.note}', []) if g.note else []
             reg = self._add(_REG_CLASS[g.kind], f'{_REG_LABEL[g.kind]} by {ent["displayName"]}', {
-                'regulator': ent, 'regulatedEntity': [shell], 'summation': summ,
+                'regulator': ent, 'regulatedEntity': [shell], 'summation': summ, 'activeUnit': self._active_unit(g.active_unit),
                 'literatureReference': [self._publication(p) for p in r.pmids]})
             regs.append(reg); claim_ids[f'regulatedBy[{i}]'] = reg['dbId']
         preceding = [key_to_shell[k] for k in r.preceding if k in key_to_shell]
@@ -306,7 +328,9 @@ class Emitter:
             'catalystActivity': cats, 'regulatedBy': regs,
             'compartment': ([self._shell_of(c) for c in r.compartments] if r.compartments
                             else [self._shell_of(r.compartment)] if r.compartment else []),
-            'summation': self._summation(r.summation, r.pmids),
+            # how the paper showed it (experimental conditions; Reactome has no attribute for them) ends the summation
+            'summation': self._summation(' '.join(x for x in (r.summation.strip(), r.experimental_context.strip()) if x),
+                                         r.pmids),
             'literatureReference': [self._publication(p) for p in r.pmids],
             'precedingEvent': preceding,
             'inferredFrom': [self._shell_of(x) for x in r.inferred_from] +

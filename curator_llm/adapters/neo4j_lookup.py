@@ -127,6 +127,18 @@ class Neo4jInstanceLookup:
                          '-[:compartment]->(:Compartment {dbId: $c}) WHERE NOT (n)-[:hasModifiedResidue]->() '
                          f'WITH DISTINCT n {_RETURN} LIMIT 5', i=str(identifier), c=int(compartment_db_id))
 
+    def find_cell_type(self, name: str) -> Optional[Dict]:
+        """Reactome's CellType (a Cell Ontology term) named `name`, by name or synonym ignoring case, or by its CL id
+        ("CL:0000057" or "0000057"). None when there is not exactly one."""
+        n = (name or '').strip()
+        if not n:
+            return None
+        ident = re.sub(r'^(CL|UBERON)[:_]', '', n, flags=re.I)
+        rows = self._run('MATCH (n:CellType) WHERE toLower(n.displayName) = toLower($n) OR n.identifier = $i '
+                         'OR any(x IN coalesce(n.name, []) WHERE toLower(x) = toLower($n)) '
+                         f'WITH DISTINCT n {_RETURN} LIMIT 2', n=n, i=ident)
+        return rows[0] if len(rows) == 1 else None
+
     def find_set_by_members(self, member_db_ids: List[int]) -> Optional[Dict]:
         """The one DefinedSet whose members are exactly these instances (mouse Smurf1 [cytosol] + Smurf2 [cytosol] is
         "Smurf1/2 [cytosol]"; Reactome's set names vary, so they are matched by members, not by name). None when there
@@ -233,8 +245,45 @@ def candidate_events(self, catalyst_accessions, participant_accessions, limit: i
     return _event_rows(self.driver, self.database, ids)
 
 
+def events_with_participants(self, db_ids, limit: int = 50):
+    """Events with one of these instances as an input or output, the most shared first."""
+    if not db_ids:
+        return []
+    with self.driver.session(database=self.database) as s:
+        ids = [r['id'] for r in s.run(
+            'MATCH (e:ReactionLikeEvent)-[:input|output]->(p:PhysicalEntity) WHERE p.dbId IN $ids '
+            'WITH e, count(DISTINCT p) AS k ORDER BY k DESC LIMIT $limit RETURN e.dbId AS id',
+            ids=[int(i) for i in db_ids], limit=int(limit))]
+    return _event_rows(self.driver, self.database, ids)
+
+
+def instance_nodes(self, db_ids, attributes):
+    """{dbId: InstanceNode}: class, plain properties, and the references named in `attributes` (with stoichiometry)."""
+    from curator_llm.ports.events import InstanceNode
+    if not db_ids:
+        return {}
+    out = {}
+    with self.driver.session(database=self.database) as s:
+        for r in s.run('MATCH (n:DatabaseObject) WHERE n.dbId IN $ids '
+                       'OPTIONAL MATCH (n)-[x]->(m:DatabaseObject) WHERE type(x) IN $atts '
+                       'RETURN n.dbId AS id, properties(n) AS props, '
+                       'collect(CASE WHEN m IS NULL THEN null ELSE [type(x), m.dbId, coalesce(x.stoichiometry, 1)] END) AS refs',
+                       ids=[int(i) for i in db_ids], atts=list(attributes)):
+            props = dict(r['props'])
+            refs = {}
+            for att, target, count in [x for x in r['refs'] if x]:
+                refs.setdefault(att, []).append((int(target), int(count)))
+            ident = props.get('variantIdentifier') or props.get('identifier') or ''
+            values = {k: (v if isinstance(v, list) else [v]) for k, v in props.items()}
+            out[int(r['id'])] = InstanceNode(int(r['id']), props.get('schemaClass') or '', props.get('displayName') or '',
+                                             props.get('stId') or '', str(ident), values, refs)
+    return out
+
+
 Neo4jInstanceLookup.events_citing = events_citing
 Neo4jInstanceLookup.candidate_events = candidate_events
+Neo4jInstanceLookup.events_with_participants = events_with_participants
+Neo4jInstanceLookup.instance_nodes = instance_nodes
 
 
 # ── read-only browsing for the chat agent (ReactomeGraph port, ports/graph.py) ─────────────────────

@@ -3,7 +3,7 @@ from typing import Dict, List, Optional, Protocol
 
 class UniProtClient(Protocol):
     def fetch(self, accession: str) -> Optional[Dict]:
-        """{accession, genes: [..], names: [..], reviewed: bool, organism: str} or None if unknown/obsolete."""
+        """{accession, genes: [..], names: [..], reviewed: bool, organism: str, length: int} or None if unknown/obsolete."""
         ...
 
     def search_gene(self, symbol: str, taxon: int = 9606) -> Optional[str]:

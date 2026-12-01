@@ -34,12 +34,16 @@ class DefaultPipeline:
     def __init__(self, lookup: InstanceLookup, uniprot: Optional[UniProtClient] = None,
                  ontology: Optional[OntologyClient] = None, model=None, review: bool = False,
                  timeout: int = 1800, extractor: Optional[Extractor] = None, events: Optional[EventLookup] = None,
-                 compartment_model=None, compartments: Optional[bool] = None):
+                 compartment_model=None, compartments: Optional[bool] = None, details_model=None,
+                 details: Optional[bool] = None):
         self.lookup, self.uniprot, self.ontology = lookup, uniprot, ontology
         self.model, self.events = model, events
         # where each participant is, from the paper (services/compartments.py); COMPARTMENTS=0 turns it off
         self.compartment_model = compartment_model
         self.compartments = (os.getenv('COMPARTMENTS', '1') != '0') if compartments is None else compartments
+        # each reaction's conditions, cell type, active units, fragments (services/reaction_details.py); DETAILS=0 off
+        self.details_model = details_model
+        self.details = (os.getenv('DETAILS', '1') != '0') if details is None else details
         self.extractor = extractor or SubprocessExtractor(timeout=timeout, review=review)
 
     def run(self, spec: PipelineInput, report: Callable[[str], None]) -> PipelineResult:
@@ -137,6 +141,24 @@ class DefaultPipeline:
             return [Issue(source='compartments', severity='warning', code='compartments_failed',
                           message=f'compartments could not be placed ({type(e).__name__}: {e}); set them by hand')]
 
+    def _details(self, draft, store, usage: list) -> List[Issue]:
+        """Conditions, cell type, active units and fragments from each reaction's quotes. Never fails the annotation."""
+        from curator_llm.services.reaction_details import add_details
+        try:
+            model = self.details_model
+            if model is None:
+                import sys
+                sys.path.insert(0, os.path.join(ROOT, 'reactome_llm'))
+                from ModelConfig import create_chat_model
+                model = create_chat_model('details')
+            find_db = lambda name: Resolver._ref_db(self.lookup, name)
+            return add_details(draft, {e.id: e for e in store.all()}, model,
+                               getattr(self.lookup, 'find_cell_type', None), self.ontology, usage, find_db)
+        except Exception as e:
+            logger.warning('details failed: %s', e)
+            return [Issue(source='details', severity='warning', code='details_failed',
+                          message=f'experimental conditions and cell types could not be read ({type(e).__name__}: {e})')]
+
     def assemble(self, spec: PipelineInput, reactions: List[dict], paper_for, papers: Dict[str, Optional[PaperText]],
                  report: Callable[[str], None], draft=None) -> PipelineResult:
         """Everything after extraction: verify quotes, build the typed draft, resolve identifiers, look for
@@ -177,8 +199,13 @@ class DefaultPipeline:
         lap('identifier resolution')
         if self.compartments and draft.reactions:
             issues += self._place(draft, store, papers, spec, usage, report)
-            issues += iss.issues_from_notes('resolver', resolver.match_existing(draft))
             lap('compartments')
+        if self.details and draft.reactions:
+            report('reading how each reaction was shown (conditions, cell type, active units)')
+            issues += self._details(draft, store, usage)
+            lap('details')
+        if (self.compartments or self.details) and draft.reactions:
+            issues += iss.issues_from_notes('resolver', resolver.match_existing(draft))
         existing = []
         if self.events is not None:
             report('checking Reactome for existing reactions')

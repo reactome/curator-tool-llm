@@ -74,6 +74,8 @@ def sync(p: EwasSpec) -> None:
     o.compartment, o.compartment_name = p.compartment, p.compartment_name
     o.compartment_source, o.compartment_quote = p.compartment_source, p.compartment_quote
     o.modifications = [m.model_copy(deep=True) for m in p.modifications]
+    o.cell_types, o.cell_type_name, o.cell_type_quote = list(p.cell_types), p.cell_type_name, p.cell_type_quote
+    o.cell_type_terms = [t.model_copy() for t in p.cell_type_terms]
     o.ortholog = None
     if before != (o.compartment.db_id if o.compartment else None, o.compartment_name,
                   [(m.psi_mod, m.coordinate) for m in o.modifications]):
@@ -186,8 +188,10 @@ def human_counterparts(draft: ReactomeDraft) -> Tuple[ReactomeDraft, List[str]]:
             'evidence_ids': [], 'inferred_from': [], 'inferred_from_keys': [r.key]})
         if h.catalyst is not None:
             h.catalyst.entity = hs[h.catalyst.entity]
+            h.catalyst.active_unit = human(h.catalyst.active_unit) if h.catalyst.active_unit else None
         for g in h.regulations:
             g.regulator = hs[g.regulator]
+            g.active_unit = human(g.active_unit) if g.active_unit else None
         d.reactions.append(h)
         for x in d.reactions:
             if x.key == r.key:

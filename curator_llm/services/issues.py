@@ -99,7 +99,7 @@ def link_to_instances(issues: List[Issue], key_to_db_id: Dict[str, int],
 # "should this reaction stay": not a molecular reaction, or no quote shows it as a result of this paper
 KEEP_CODES = frozenset({'qa_not_a_reaction', 'qa_only_cited', 'qa_negative_only', 'qa_hedged_only', 'qa_methods_only'})
 _IDENTIFIER_PREFIXES = ('needs_resolution', 'uniprot', 'chebi', 'new_reference_entity', 'go_', 'compartment_',
-                        'psimod_', 'duplicate_entities')
+                        'psimod_', 'duplicate_entities', 'cell_type_not_in_reactome')
 _EVIDENCE_CODES = frozenset({'qa_no_evidence', 'qa_only_assertion',
                              'qa_fuzzy_evidence', 'qa_non_human_evidence', 'qa_no_summation',
                              'qa_no_literature_reference', 'quote_rejected', 'qa_unsupported_catalyst',
@@ -120,7 +120,7 @@ def categorize(i: Issue) -> str:
         return 'evidence'
     if i.source == 'pipeline' or c.startswith('paper_') or c == 'cited_only_left_out':
         return 'paper'
-    if c.startswith('qa_') or i.source in ('builder', 'emitter', 'checks'):
+    if c.startswith('qa_') or i.source in ('builder', 'emitter', 'checks', 'details'):
         return 'content'
     return 'other'
 

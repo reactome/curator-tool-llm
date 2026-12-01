@@ -71,7 +71,7 @@ TOOLS: List[Dict[str, Any]] = [
     {'name': 'search_paper', 'description': 'Search the paper text (all of the session\'s papers when there are several). Returns passages with the paper (source), section, page and figure. Quote from these verbatim when you attach evidence.',
      'input_schema': {'type': 'object', 'properties': {'query': {'type': 'string'}, 'source': {'type': 'string', 'description': 'optional: search only this paper (its source tag, e.g. PMID:24751536)'}, 'section': {'type': 'string', 'description': 'optional: Abstract, Results And Discussion, Materials And Methods, ...'}},
                       'required': ['query']}},
-    {'name': 'find_existing_reactome', 'description': 'Check whether Reactome already has a draft reaction (matched on UniProt accessions). Omit key to check every reaction. Returns matches with level same | similar, the existing reaction name, stable id and why.',
+    {'name': 'find_existing_reactome', 'description': 'Check whether Reactome already has a draft reaction (compared by the defining attributes of Reactome: inputs, outputs, catalyst activity, all the way down). Omit key to check every reaction. Returns matches with level same | similar, the existing reaction name, stable id and why.',
      'input_schema': {'type': 'object', 'properties': {'key': {'type': 'string'}}}},
     {'name': 'run_qa', 'description': 'QA one reaction: rule checks (missing evidence, unsupported catalyst/regulation, no change between inputs and outputs, ...) plus a model review. Returns a verdict and findings; they are also recorded as issues.',
      'input_schema': {'type': 'object', 'properties': {'key': {'type': 'string'}}, 'required': ['key']}},

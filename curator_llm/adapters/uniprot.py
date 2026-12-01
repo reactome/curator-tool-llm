@@ -32,7 +32,8 @@ class RestUniProtClient:
                         aliases += [s['value'] for s in n.get('shortNames', [])]
                 out = {'accession': j.get('primaryAccession', acc), 'genes': genes, 'names': names, 'aliases': aliases,
                        'reviewed': 'reviewed' in j.get('entryType', '').lower() and 'unreviewed' not in j.get('entryType', '').lower(),
-                       'organism': j.get('organism', {}).get('scientificName', '')}
+                       'organism': j.get('organism', {}).get('scientificName', ''),
+                       'length': (j.get('sequence') or {}).get('length')}
         elif r.status_code not in (400, 404, 410):
             r.raise_for_status()
         self._cache[acc] = out

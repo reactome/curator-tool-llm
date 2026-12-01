@@ -246,7 +246,7 @@ class Resolver:
             if p.existing is not None or p.compartment is None or not isinstance(p, (EwasSpec, SimpleEntitySpec)):
                 continue
             classes = ['EntityWithAccessionedSequence'] if isinstance(p, EwasSpec) else ['SimpleEntity']
-            hit = _ref(self._call('Reactome graph', self.lookup.find_by_display_name, entity_display_name(p), classes))
+            hit = self._by_name(p, classes)
             if hit is None and find is not None and not getattr(p, 'modifications', None):
                 ident = p.uniprot if isinstance(p, EwasSpec) else ((p.chebi or '').split(':')[-1] or None)
                 if not ident and p.reference_entity is not None:        # a gene/transcript/molecule found in Reactome
@@ -254,6 +254,7 @@ class Resolver:
                     ident = m.group(1) if m else None
                 rows = self._call('Reactome graph', find, ident, p.compartment.db_id, default=[]) if ident else []
                 hit = _ref(rows[0]) if len(rows) == 1 else None
+                hit = hit if hit is not None and self._fits(p, hit) else None
             if hit is not None:
                 p.existing = hit
                 notes.append(f'{p.name}: uses the existing Reactome instance {hit.display_name} (dbId {hit.db_id})')
@@ -289,6 +290,40 @@ class Resolver:
                     notes.append(f'{p.name}: human counterpart: uses the existing Reactome set {hit.display_name} '
                                  f'(dbId {hit.db_id})')
         return notes
+
+    @staticmethod
+    def _ref_db(lookup, name: str) -> Optional[ExistingRef]:
+        """Reactome's ReferenceDatabase called `name` ("CL", "UBERON")."""
+        try:
+            return _ref(lookup.find_by_display_name(name, ['ReferenceDatabase']))
+        except Exception:
+            return None
+
+    def _by_name(self, p, classes: List[str]) -> Optional[ExistingRef]:
+        """The existing instance with this entity's display name, if it is this entity: a display name does not show a
+        cell type or a fragment's range, so those are checked too."""
+        hit = _ref(self._call('Reactome graph', self.lookup.find_by_display_name, entity_display_name(p), classes))
+        return hit if hit is not None and self._fits(p, hit) else None
+
+    def _fits(self, p, hit: ExistingRef) -> bool:
+        """Same cell types (Reactome's cellType is defining: a cell-type-specific instance is another instance), and for a
+        fragment the paper describes, the same residues. Without a way to read the instance, only a molecule with no cell
+        type and no paper fragment is taken."""
+        fragment = isinstance(p, EwasSpec) and p.coordinates_source == 'paper'
+        if p.cell_type_terms:                     # a cell type Reactome has no CellType for: nothing there has it
+            return False
+        read = getattr(self.lookup, 'instance_nodes', None)
+        if read is None:
+            return not p.cell_types and not fragment
+        node = (self._call('Reactome graph', read, [hit.db_id], ['cellType'], default={}) or {}).get(hit.db_id)
+        if node is None:
+            return not p.cell_types and not fragment
+        if {t for t, _ in node.refs.get('cellType', [])} != {c.db_id for c in p.cell_types}:
+            return False
+        if fragment:
+            first = lambda k: (node.values.get(k) or [None])[0]
+            return (first('startCoordinate'), first('endCoordinate')) == (p.start_coordinate, p.end_coordinate)
+        return True
 
     def _graph_accession(self, name: str, species: str = 'Homo sapiens') -> Optional[str]:
         """The accession Reactome already uses for this protein name in this species (no external call), when the
@@ -332,12 +367,12 @@ class Resolver:
                 if note:
                     self._note(note)
             if p.existing is None and p.compartment is not None:
-                p.existing = _ref(self.lookup.find_by_display_name(
-                    entity_display_name(p), ['EntityWithAccessionedSequence']))
+                p.existing = self._by_name(p, ['EntityWithAccessionedSequence'])
             return
         if not p.uniprot and p.species_ref is None and not human:
             p.needs_resolution.append('uniprot')          # an organism Reactome does not have: nothing to search in
             return
+        info = None
         if not p.uniprot and (acc := self._graph_accession(p.name, p.species)):
             p.uniprot = acc
             self._note(f'{p.name}: UniProt {acc} found in the Reactome graph by name' +
@@ -348,6 +383,8 @@ class Resolver:
                 if info is False:
                     p.needs_resolution.append('uniprot-unchecked')
                 elif info is None:
+                    if p.coordinates_source == 'uniprot':           # the chain of an accession that is gone
+                        p.start_coordinate = p.end_coordinate = p.coordinates_source = None
                     self._note(f'{p.name}: UniProt accession {p.uniprot} does not exist or is obsolete; removed')
                     p.uniprot = None
                     p.needs_resolution.append('uniprot')
@@ -374,13 +411,15 @@ class Resolver:
                     p.needs_resolution.append('uniprot')
                     if human:
                         self._note_candidates(p)
+        if p.coordinates_source in (None, 'uniprot') and p.uniprot and isinstance(info, dict) and info.get('length'):
+            # the whole chain, as Reactome records a full-length protein (a fragment from the paper is left as it is)
+            p.start_coordinate, p.end_coordinate, p.coordinates_source = 1, int(info['length']), 'uniprot'
         if p.uniprot and p.reference_entity is None:
             p.reference_entity = self.reference_gene_product(p.uniprot)
         for m in p.modifications:
             self._modification(m)
         if not p.modifications and p.existing is None and p.compartment is not None:
-            p.existing = _ref(self.lookup.find_by_display_name(
-                entity_display_name(p), ['EntityWithAccessionedSequence']))
+            p.existing = self._by_name(p, ['EntityWithAccessionedSequence'])
 
     def _modification(self, m: ModifiedResidueSpec):
         if m.psi_mod and m.psi_mod in PSI_MOD:
@@ -399,7 +438,6 @@ class Resolver:
                 p.chebi = hits[0]['identifier']
                 self._note(f'{p.name}: ChEBI {p.chebi} suggested by label search; confirm the right charge form')
         if p.existing is None and p.compartment is not None:
-            p.existing = _ref(self.lookup.find_by_display_name(
-                entity_display_name(p), ['SimpleEntity']))
+            p.existing = self._by_name(p, ['SimpleEntity'])
         if p.reference_entity is None and p.existing is None and not p.chebi:
             p.needs_resolution.append('chebi')
