@@ -52,11 +52,13 @@ class EmitResult:
 class Emitter:
     def __init__(self, draft: ReactomeDraft, evidence: Optional[Dict[str, Evidence]] = None,
                  first_db_id: int = -1):
-        self.d = draft
+        from curator_llm.services.orthology import human_counterparts
+        # reactions shown in a model organism (a mouse study) get the human reaction inferred from them
+        self.d, notes = human_counterparts(draft)
         self.evidence = evidence or {}
         self.next_id = first_db_id
         self.new: List[dict] = []
-        self.warnings: List[str] = []
+        self.warnings: List[str] = list(notes)
         self._shells: Dict[str, dict] = {}       # participant/reaction key -> shell
         self._pubs: Dict[str, dict] = {}
         self._refs: Dict[str, dict] = {}         # memo for shared new instances (reference entities)
@@ -163,6 +165,21 @@ class Emitter:
         keys = list(r.inputs) + list(r.outputs) + [g.regulator for g in r.regulations] + \
             ([r.catalyst.entity] if r.catalyst else [])
         return list(self._organisms(keys)[1].values())
+
+    def _reaction_species(self, r: ReactionSpec) -> dict:
+        """A reaction shown in a model organism (all its molecules mouse) is that organism's; any other is human, with
+        the other organisms (a virus) as relatedSpecies."""
+        from curator_llm.services.orthology import reaction_organism
+        related = self._related_species(r)
+        organism = reaction_organism(self.d, r)
+        own = [x for x in related if x.display_name == organism] if organism else []
+        if own:
+            return {'species': [self._shell_of(own[0])], 'relatedSpecies': []}
+        if organism:
+            self.warnings.append(f'{r.name}: species "{organism}" is not resolved to a Species instance; set it manually')
+            return {'species': [], 'relatedSpecies': []}
+        return {'species': [self._shell_of(HUMAN)] if r.species == 'Homo sapiens' else [],
+                'relatedSpecies': [self._shell_of(x) for x in related]}
 
     def _compartment(self, p) -> List[dict]:
         if p.compartment is not None:
@@ -292,9 +309,9 @@ class Emitter:
             'summation': self._summation(r.summation, r.pmids),
             'literatureReference': [self._publication(p) for p in r.pmids],
             'precedingEvent': preceding,
-            'inferredFrom': [self._shell_of(x) for x in r.inferred_from],
-            'species': [self._shell_of(HUMAN)] if r.species == 'Homo sapiens' else [],
-            'relatedSpecies': [self._shell_of(x) for x in self._related_species(r)],
+            'inferredFrom': [self._shell_of(x) for x in r.inferred_from] +
+                            [key_to_shell[k] for k in r.inferred_from_keys if k in key_to_shell],
+            **self._reaction_species(r),
         }
         attrs = {k: v for k, v in attrs.items() if v not in (None, '', [])}
         inst = {'dbId': reaction_id, 'displayName': r.name, 'schemaClassName': shell['schemaClassName'],

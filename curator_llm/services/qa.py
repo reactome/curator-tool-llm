@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 from curator_llm.models.evidence import ClaimOrigin, Evidence, Verification
 from curator_llm.models.reactome import ReactionSpec, ReactomeDraft, SimpleEntitySpec
 from curator_llm.services.dedup_prefilter import side_tokens, tokens
+from curator_llm.services.entity_sets import needs_set
+from curator_llm.services.orthology import MODEL_ORGANISMS, mixed_organisms, organism_name, reaction_organism
 
 
 class QAFinding(BaseModel):
@@ -140,10 +142,30 @@ def rule_findings(draft: ReactomeDraft, r: ReactionSpec, evidence: Dict[str, Evi
         if quotes and all(describes_method_or_figure(e) for e in quotes):
             F('warning', 'qa_methods_only', 'every quote comes from Methods or describes a figure panel ("Western blot '
               'showing ..."), none states a result: check that the paper reports this as a finding', 'evidence')
-        species = {e.experimental_species for e in ev if e.experimental_species}
-        if species and 'Homo sapiens' not in species:
-            F('info', 'qa_non_human_evidence',
-              f'the evidence is from {", ".join(sorted(species))}, not human; consider inferredFrom', 'evidence')
+        species = {organism_name(e.experimental_species) for e in ev if organism_name(e.experimental_species)}
+        organism = reaction_organism(draft, r) or 'Homo sapiens'
+        model = sorted(species & MODEL_ORGANISMS)
+        if species and organism not in species and not mixed_organisms(draft, r):
+            if organism == 'Homo sapiens' and model:
+                F('info', 'qa_non_human_evidence',
+                  f'the evidence is from {", ".join(sorted(species))}, not human: give its proteins/genes the species '
+                  f'{model[0]} (each with its human ortholog), and the human reaction is inferred from it; or keep it '
+                  f'human if they stand in for the human proteins', 'evidence')
+            elif organism == 'Homo sapiens' and 'Homo sapiens' not in species:
+                F('info', 'qa_non_human_evidence',
+                  f'the evidence is from {", ".join(sorted(species))}, not human; consider inferredFrom', 'evidence')
+            elif organism != 'Homo sapiens':
+                F('info', 'qa_non_human_evidence',
+                  f'its molecules are {organism}, but the evidence is from {", ".join(sorted(species))}; check the '
+                  f'species', 'evidence')
+    alt = needs_set(draft, r, evidence)
+    if alt:
+        F('warning', 'qa_alternatives_not_set', alt, 'participants')
+    mixed = mixed_organisms(draft, r)
+    if mixed:
+        F('warning', 'qa_mixed_species',
+          f'it mixes molecules of {", ".join(mixed)}: make them one organism (a model organism\'s reaction gets the '
+          f'human one inferred from it)', 'participants')
     if not r.summation.strip():
         F('info', 'qa_no_summation', 'no summation text', 'summation')
     if not r.pmids:
@@ -156,7 +178,8 @@ def rule_findings(draft: ReactomeDraft, r: ReactionSpec, evidence: Dict[str, Evi
 AUTO_RULE_CODES = frozenset({'qa_no_inputs', 'qa_no_outputs', 'qa_no_change', 'qa_catalyst_not_protein',
                              'qa_catalyst_is_output', 'qa_catalyst_is_consumed', 'qa_regulator_is_input',
                              'qa_conflicting_regulation', 'qa_only_cited', 'qa_negative_only', 'qa_hedged_only',
-                             'qa_methods_only', 'qa_possible_duplicate'})
+                             'qa_methods_only', 'qa_possible_duplicate', 'qa_non_human_evidence',
+                             'qa_mixed_species', 'qa_alternatives_not_set'})
 
 
 def _jaccard(a, b) -> float:
@@ -243,12 +266,17 @@ FIX_FIRST_ACTIONS = 3        # this many errors in one reaction and it goes to t
 def _llm_prompt(draft: ReactomeDraft, r: ReactionSpec, evidence: Dict[str, Evidence], rules: List[QAFinding]) -> str:
     used = set(r.inputs + r.outputs + [g.regulator for g in r.regulations] + ([r.catalyst.entity] if r.catalyst else []))
     return json.dumps({
-        'reaction': r.model_dump(mode='json', exclude={'evidence_ids'}),
+        'reaction': {**r.model_dump(mode='json', exclude={'evidence_ids'}),
+                     'species': reaction_organism(draft, r) or r.species},      # a saved draft may predate it
         'participants': {k: draft.participants[k].model_dump(mode='json', exclude={'needs_resolution', 'existing'}) for k in used},
         'quotes': [{'quote': e.quote, 'supports': e.supports, 'system': e.system, 'species': e.experimental_species,
                     'origin': e.claim_origin.value, 'section': e.section}
                    for e in (evidence[i] for i in r.evidence_ids if i in evidence)],
-        'rule_findings_already_reported': [f.message for f in rules]}, indent=1)
+        'rule_findings_already_reported': [f.message for f in rules],
+        **({'species_note': f'This reaction is annotated in {organism}, as the experiments were, with that organism\'s '
+                            f'molecules. Code builds the human reaction from it (each participant\'s "ortholog") and '
+                            f'marks it inferredFrom this one, as Reactome does: do not ask for that.'}
+           if (organism := reaction_organism(draft, r)) else {})}, indent=1)
 
 
 def parse_llm_review(text: str) -> Dict[str, Any]:

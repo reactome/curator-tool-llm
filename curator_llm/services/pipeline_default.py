@@ -19,6 +19,7 @@ from curator_llm.services import issues as iss
 from curator_llm.services.draft_builder import build_draft
 from curator_llm.services.evidence_attach import attach_evidence
 from curator_llm.services.evidence_store import EvidenceStore
+from curator_llm.services.entity_sets import make_sets
 from curator_llm.services.existing_events import find_existing
 from curator_llm.services.extraction import SubprocessExtractor
 from curator_llm.services.paper_loader import load_paper_text
@@ -166,6 +167,9 @@ class DefaultPipeline:
             draft, notes = build_draft(spec.focus or 'the paper', reactions, accession, self.model, usage=usage)
             issues += iss.issues_from_notes('builder', notes)
 
+        # alternatives the paper names together ("Smurf1 or Smurf2") are one DefinedSet (services/entity_sets.py)
+        draft, set_notes = make_sets(draft, {e.id: e for e in store.all()})
+        issues += iss.issues_from_notes('builder', set_notes)
         lap('quote verification + draft build')
         report('resolving identifiers')
         resolver = Resolver(self.lookup, self.uniprot, self.ontology)

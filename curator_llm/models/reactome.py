@@ -31,7 +31,8 @@ class _Participant(BaseModel):
     compartment: Optional[ExistingRef] = None
     compartment_name: Optional[str] = None   # kept so an unresolved compartment is not silently lost
     # how the compartment was found (services/compartments.py): stated | shown (by the paper, with compartment_quote) |
-    # parts (all its components placed, in one compartment) | curator (a suggestion the curator accepted) | None
+    # parts (all its components/members placed, in one compartment) | set (a member: where its DefinedSet is) |
+    # curator (a suggestion the curator accepted) | None
     compartment_source: Optional[str] = None
     compartment_quote: Optional[str] = None
     # no evidence in the paper: a likely compartment from general knowledge, offered as a suggested fix (never applied);
@@ -60,9 +61,15 @@ class EwasSpec(_Participant):
     # species_ref is the Species instance it resolves to (None for human, which the emitter knows already).
     species: str = 'Homo sapiens'
     species_ref: Optional[ExistingRef] = None
+    # a molecule of a model organism (a mouse protein in a mouse study): its human counterpart, resolved like any human
+    # entity. The emitter builds the human reaction from it, inferredFrom the model organism's (services/orthology.py).
+    ortholog: Optional['EwasSpec'] = None
     start_coordinate: Optional[int] = None
     end_coordinate: Optional[int] = None
     modifications: List[ModifiedResidueSpec] = Field(default_factory=list)
+
+
+EwasSpec.model_rebuild()
 
 
 class SimpleEntitySpec(_Participant):
@@ -79,6 +86,9 @@ class ComplexSpec(_Participant):
 class DefinedSetSpec(_Participant):
     kind: Literal['set'] = 'set'
     members: List[str] = Field(default_factory=list)
+    # a set of a model organism's molecules (mouse Smurf1/2): the existing human set of their orthologs, if Reactome has
+    # one ("SMURF [cytosol]"); the human set the emitter infers reuses it (services/orthology.py)
+    ortholog_existing: Optional[ExistingRef] = None
 
 
 Participant = Union[EwasSpec, SimpleEntitySpec, ComplexSpec, DefinedSetSpec]
@@ -116,6 +126,7 @@ class ReactionSpec(BaseModel):
     evidence_ids: List[str] = Field(default_factory=list)
     preceding: List[str] = Field(default_factory=list)   # reaction keys this one follows
     inferred_from: List[ExistingRef] = Field(default_factory=list)
+    inferred_from_keys: List[str] = Field(default_factory=list)   # reactions of this draft (a human one: the mouse one)
     species: str = 'Homo sapiens'
     existing: Optional[ExistingRef] = None   # set when Reactome already has this reaction
 

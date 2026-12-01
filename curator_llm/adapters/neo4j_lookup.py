@@ -127,6 +127,19 @@ class Neo4jInstanceLookup:
                          '-[:compartment]->(:Compartment {dbId: $c}) WHERE NOT (n)-[:hasModifiedResidue]->() '
                          f'WITH DISTINCT n {_RETURN} LIMIT 5', i=str(identifier), c=int(compartment_db_id))
 
+    def find_set_by_members(self, member_db_ids: List[int]) -> Optional[Dict]:
+        """The one DefinedSet whose members are exactly these instances (mouse Smurf1 [cytosol] + Smurf2 [cytosol] is
+        "Smurf1/2 [cytosol]"; Reactome's set names vary, so they are matched by members, not by name). None when there
+        is not exactly one."""
+        ids = sorted({int(i) for i in member_db_ids})
+        if len(ids) < 2:
+            return None
+        rows = self._run('MATCH (m:PhysicalEntity {dbId: $first})<-[:hasMember]-(n:DefinedSet) '
+                         'MATCH (n)-[:hasMember]->(x) WITH n, collect(DISTINCT x.dbId) AS got '
+                         'WHERE size(got) = size($ids) AND all(i IN $ids WHERE i IN got) '
+                         f'WITH DISTINCT n {_RETURN} LIMIT 2', first=ids[0], ids=ids)
+        return rows[0] if len(rows) == 1 else None
+
     def compartments(self, min_uses: int = 50) -> List[Dict]:
         """Reactome's compartments in real use (on at least `min_uses` physical entities), most used first:
         [{dbId, displayName, schemaClassName, uses}]. The vocabulary services/compartments.py maps answers onto."""

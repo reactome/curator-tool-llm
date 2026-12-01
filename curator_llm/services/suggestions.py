@@ -13,7 +13,8 @@ from curator_llm.models.reactome import ReactomeDraft
 @dataclass
 class Suggestion:
     reaction_key: str
-    code: str               # the kind of fix: 'enzyme_as_input' | 'missing_pmids' | 'remove_reaction' | 'compartment'
+    code: str               # the kind of fix: 'enzyme_as_input' | 'missing_pmids' | 'remove_reaction' | 'compartment' |
+                            # 'defined_set'
     reason: str
     ops: List[dict]         # RFC 6902 patch against the draft
 
@@ -115,6 +116,21 @@ def _compartments(draft: ReactomeDraft, gone: set) -> List[Suggestion]:
     return out
 
 
+def _alternatives(draft: ReactomeDraft, evidence: Dict[str, Evidence], gone: set) -> List[Suggestion]:
+    """Alternatives the paper names together ("Smurf1 or Smurf2") listed as separate participants: one DefinedSet in
+    their place (services/entity_sets.py)."""
+    from curator_llm.services.entity_sets import alternatives, described, set_ops
+    out = []
+    for r in draft.reactions:
+        found = alternatives(draft, r, evidence) if r.key not in gone else []
+        if found:
+            ops, names = set_ops(draft, r, found)
+            made = f'a new DefinedSet {", ".join(names)}' if names else 'the DefinedSet the draft already has'
+            out.append(Suggestion(r.key, 'defined_set', f'"{r.name}": the paper names {described(draft, found)} as '
+                                  f'alternatives; use {made} in their place', ops))
+    return out
+
+
 def suggest_fixes(draft: ReactomeDraft, evidence: List[Evidence], reviews: Collection[str] = (),
                   issues: Iterable = ()) -> List[Suggestion]:
     """`reviews`: source tags of the papers that are review articles (their cited statements are evidence). `issues`: the
@@ -123,4 +139,4 @@ def suggest_fixes(draft: ReactomeDraft, evidence: List[Evidence], reviews: Colle
     removed = _unsupported(draft, by_id, reviews, list(issues))
     gone = {s.reaction_key for s in removed}               # no point fixing the inputs of a reaction to be removed
     return (removed + [s for s in _enzyme_as_input(draft) + _missing_pmids(draft, by_id) if s.reaction_key not in gone]
-            + _compartments(draft, gone))
+            + _alternatives(draft, by_id, gone) + _compartments(draft, gone))

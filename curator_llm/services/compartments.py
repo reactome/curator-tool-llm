@@ -486,6 +486,7 @@ def assign_compartments(draft: ReactomeDraft, evidence: Dict[str, Any], texts: D
                                         f'{", ".join(main_rx)} and in {refs[cid].display_name} in {", ".join(rxs)}; '
                                         f'{", ".join(rxs)} now use{"s" if len(rxs) == 1 else ""} '
                                         f'{P[target].name} [{refs[cid].display_name}]'))
+    set_members(draft)
     # participants the text does not place anywhere: left empty, maybe with a suggestion
     used = {k for r in draft.reactions for _, k in roles(r)}
     for k in sorted(used, key=lambda x: list(P).index(x) if x in P else 0):
@@ -508,6 +509,38 @@ def assign_compartments(draft: ReactomeDraft, evidence: Dict[str, Any], texts: D
         r.compartments = seen
         r.compartment = seen[0] if seen else r.compartment
     return issues
+
+
+def set_members(draft: ReactomeDraft) -> None:
+    """Reactome: a DefinedSet's members are where the set is. A placed set puts its members there (basis 'set'); a member
+    the paper places elsewhere, or that a reaction uses on its own while unplaced, is replaced in the set by the same
+    molecule in the set's compartment (an existing participant, or a copy). An unplaced set whose members are all
+    placed in one compartment is placed there (basis 'parts')."""
+    P = draft.participants
+    direct = {k for r in draft.reactions for _, k in roles(r)}
+    for key, st in list(P.items()):
+        if not isinstance(st, DefinedSetSpec):
+            continue
+        members = [P[m] for m in st.members if m in P]
+        if st.compartment is None:
+            where = {m.compartment.db_id: m.compartment for m in members if m.compartment is not None}
+            if members and len(where) == 1 and all(m.compartment is not None for m in members):
+                (ref,) = where.values()
+                _set(st, ref, (ref, 'parts', None, None))
+            continue
+        how = (st.compartment, 'set', st.compartment_quote, None)
+        out = []
+        for m in st.members:
+            q = P.get(m)
+            if q is None or isinstance(q, (ComplexSpec, DefinedSetSpec)) or (
+                    q.compartment is not None and q.compartment.db_id == st.compartment.db_id):
+                out.append(m)
+            elif q.compartment is None and m not in direct:
+                _set(q, st.compartment, how)
+                out.append(m)
+            else:
+                out.append(_entity_in(draft, m, st.compartment, how))
+        st.members = list(dict.fromkeys(out))
 
 
 def _set(p, ref: ExistingRef, how: tuple):

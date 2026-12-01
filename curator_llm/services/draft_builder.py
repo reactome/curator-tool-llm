@@ -17,6 +17,7 @@ from curator_llm.models.reactome import (CatalystSpec, ComplexSpec, DefinedSetSp
                                          ModifiedResidueSpec, PathwaySpec, ReactionSpec, ReactomeDraft,
                                          RegulationSpec, SimpleEntitySpec)
 from curator_llm.models.usage import UsageEntry
+from curator_llm.services.orthology import is_model_organism, organism_name
 from curator_llm.services.resolvers import PSI_MOD
 from curator_llm.services.sources import record_pmids as _record_pmids
 
@@ -37,8 +38,12 @@ class LlmEntity(BaseModel):
     uniprot: Optional[str] = Field(None, description="UniProt accession ONLY if it was given to you; otherwise null")
     chebi: Optional[str] = Field(None, description="ChEBI id ONLY if certain; otherwise null")
     compartment: Optional[str] = Field(None, description="Compartment name ONLY if the reaction states it; otherwise null")
-    species: Optional[str] = Field(None, description="Organism of a protein, gene or rna that is NOT human (a viral, "
-                                   "bacterial or parasite molecule), e.g. 'Human herpesvirus 8'; null for human ones")
+    species: Optional[str] = Field(None, description="Organism of a protein, gene or rna that is NOT human: the model "
+                                   "organism it was studied in (e.g. 'Mus musculus') or a pathogen (e.g. 'Human "
+                                   "herpesvirus 8'); null for human ones")
+    human_ortholog: Optional[str] = Field(None, description="For a model organism's protein, gene or rna only: the "
+                                          "official HUMAN gene symbol of its ortholog (mouse Smurf1 -> SMURF1, fly ptc "
+                                          "-> PTCH1); null otherwise")
     modifications: List[LlmModification] = Field(default_factory=list)
     components: List[str] = Field(default_factory=list, description="Entity keys, for complexes")
     members: List[str] = Field(default_factory=list, description="Entity keys, for sets")
@@ -84,7 +89,12 @@ def _items(reactions: List[dict]) -> List[Dict[str, Any]]:
         keep['summation'] = (summ[0].get('text') if isinstance(summ, list) and summ and isinstance(summ[0], dict)
                              else summ.get('text') if isinstance(summ, dict) else summ) or ''
         pm = _record_pmids(r)
-        out.append({'index': i, 'pmid': pm[0] if pm else None, 'reaction': keep})
+        item = {'index': i, 'pmid': pm[0] if pm else None, 'reaction': keep}
+        species = sorted({organism_name(m.get('experimental_species')) for m in (a.get('evidence_details') or {}).values()
+                          if isinstance(m, dict) and organism_name(m.get('experimental_species'))})
+        if species:
+            item['experimental_species'] = species
+        out.append(item)
     return out
 
 
@@ -127,8 +137,26 @@ PARTICIPANTS (entities)
   organism (e.g. "Human herpesvirus 8" for KSHV, "Human gammaherpesvirus 4" for EBV, "Human immunodeficiency virus 1")
   and name it by its official UniProt gene name, which is often not what the paper calls it (KSHV LANA is "LANA1").
   Human molecules, and host molecules in such papers, leave species null.
+- MODEL ORGANISMS. Each input reaction lists experimental_species: the organisms its experiments used. When they are
+  all ONE non-human model organism (mouse, rat, zebrafish, Xenopus, chicken, fly, worm, yeast ...: mouse cells such as
+  MEFs or NIH-3T3, mouse tissue, mouse proteins), the reaction is that organism's: its proteins, genes and rnas get
+  species = the Latin name ("Mus musculus"), are named by THAT organism's gene symbol as the paper writes it (Smurf1,
+  Ptch1), and get human_ortholog = the official human gene symbol of the ortholog (SMURF1, PTCH1). Code builds the
+  human reaction from them. When a reaction has any human evidence (human cells such as HEK293 or HeLa, human
+  proteins), or none is stated, it is human: species null, human gene symbols. A molecule used in both kinds of
+  reaction is two entities (mouse Smurf1 and human SMURF1). A recombinant ortholog standing in for the human protein in
+  an otherwise human study (an insect PINK1) is not a model-organism reaction: keep it human. Small molecules never
+  have a species. All molecules of one reaction are of one organism (apart from a pathogen's).
 - Complexes list their component entity keys. Sets list member keys. Do not create entities for phenotypes
   or measurements.
+- SETS (Reactome DefinedSet). When the paper treats several molecules as ALTERNATIVES in the same role -- "Smurf1 or
+  Smurf2", "Smurf1/2", "Smurf1/Smurf2", paralogs acting redundantly, either one shown to do the same thing in the same
+  assay -- make ONE set entity: kind set, members = the alternatives' keys, named "<A>/<B>" in Reactome style (shared
+  prefix once: "Smurf1/2", else "NEDD4L/SMURF2"). Use the set in their place: as the input, the catalyst, the regulator,
+  and as the component of the complex formed ("Ptch1:Smurf1/2" has components ptch1 and the set). Never list
+  alternatives as separate inputs of one reaction (that says both are consumed together) or as separate components of
+  one complex, unless the paper shows them bound TOGETHER. Members are of one kind and one organism; each member is
+  also an entity of its own.
 - compartment: only when the reaction states where it happens or where the species is; else null.
 
 REACTIONS
@@ -146,7 +174,7 @@ INPUT REACTIONS (JSON):
 
 
 def _is_human(species: str) -> bool:
-    return species.strip().lower() in ('homo sapiens', 'human', 'h. sapiens', '9606')
+    return organism_name(species) == 'Homo sapiens'
 
 
 # ── assembly ───────────────────────────────────────────────────────────────
@@ -162,7 +190,12 @@ def assemble(gene: str, reactions: List[dict], ex: DraftExtraction,
             notes.append(f'duplicate entity key {e.key}: the later one was ignored')
             continue
         common = {'key': e.key, 'name': e.name, 'compartment_name': e.compartment}
-        seq = {'species': e.species.strip()} if e.species and e.species.strip() and not _is_human(e.species) else {}
+        seq = {'species': organism_name(e.species)} if e.species and e.species.strip() and not _is_human(e.species) else {}
+        if seq and is_model_organism(seq['species']) and e.human_ortholog and e.human_ortholog.strip():
+            symbol = e.human_ortholog.strip()
+            suffix = ' gene' if e.kind == 'gene' else ' mRNA' if e.kind == 'rna' and not symbol.lower().startswith('mir') else ''
+            seq['ortholog'] = EwasSpec(key=e.key, name=symbol + suffix,
+                                       molecule='dna' if e.kind == 'gene' else 'rna' if e.kind == 'rna' else 'protein')
         if e.kind in ('gene', 'rna'):
             d.participants[e.key] = EwasSpec(**common, **seq, molecule='dna' if e.kind == 'gene' else 'rna')
         elif e.kind == 'protein':
@@ -253,15 +286,31 @@ def build_draft(gene: str, reactions: List[dict], accession: Optional[str] = Non
         from ModelConfig import create_chat_model
         model = create_chat_model('draft')
     counter = UsageMetadataCallbackHandler()          # the structured-output wrapper hides the raw reply's usage
-    ex = model.with_structured_output(DraftExtraction, method='json_schema').invoke(build_prompt(gene, reactions, accession),
-                                                              config={'callbacks': [counter]})
+    prompt = build_prompt(gene, reactions, accession)
+    ex, retried = None, []
+    for attempt in range(2):
+        got = model.with_structured_output(DraftExtraction, method='json_schema').invoke(
+            prompt, config={'callbacks': [counter]})
+        n = len({r.source_index for r in got.reactions if 0 <= r.source_index < len(reactions)}) \
+            if isinstance(got, DraftExtraction) else -1
+        best = len({r.source_index for r in ex.reactions if 0 <= r.source_index < len(reactions)}) if ex else -1
+        if ex is None or n > best:
+            ex = got if isinstance(got, DraftExtraction) else ex
+        # the model sometimes stops early with a valid but short reply (PMID 24925320: 3 entities, no reactions, out
+        # of 23): ask once more rather than lose the paper's reactions
+        if n * 2 >= len(reactions):
+            break
+        retried.append(f'the draft step returned {max(n, 0)} of {len(reactions)} reactions'
+                       + ('; asked again' if attempt == 0 else ''))
+        logger.warning(retried[-1])
     if usage is not None:
         for name, u in counter.usage_metadata.items():
             detail = u.get('input_token_details') or {}
-            usage.append(UsageEntry(step='draft', calls=1, model=name, input_tokens=u.get('input_tokens', 0),
+            usage.append(UsageEntry(step='draft', calls=attempt + 1, model=name, input_tokens=u.get('input_tokens', 0),
                                     output_tokens=u.get('output_tokens', 0),
                                     cache_read_tokens=detail.get('cache_read', 0),
                                     cache_write_tokens=detail.get('cache_creation', 0)))
     if not isinstance(ex, DraftExtraction):
         raise ValueError(f'unexpected model output: {type(ex)}')
-    return assemble(gene, reactions, ex, pathway_name)
+    draft, notes = assemble(gene, reactions, ex, pathway_name)
+    return draft, retried + notes

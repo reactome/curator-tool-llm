@@ -182,7 +182,11 @@ def organize(issues: List[Issue], draft: Optional[ReactomeDraft], proposals: Ite
         for op in p.ops:
             path = op.get('path', '')
             parts = path.strip('/').split('/')
-            if op.get('op') == 'remove' and len(parts) == 2 and parts[0] == 'reactions':
+            if op.get('op') == 'test' and len(parts) == 3 and parts[0] == 'reactions' and any(
+                    o.get('op') == 'add' and (o.get('value') or {}).get('kind') == 'set' or
+                    o.get('path', '').endswith('/components') for o in p.ops):
+                fix[(parts[1], 'qa_alternatives_not_set')] = p.id      # a DefinedSet in place of the alternatives
+            elif op.get('op') == 'remove' and len(parts) == 2 and parts[0] == 'reactions':
                 fix[(parts[1], 'keep')] = p.id
             elif op.get('op') == 'remove' and len(parts) == 4 and parts[0] == 'reactions' and parts[2] == 'inputs':
                 fix[(parts[1], 'qa_catalyst_is_consumed')] = p.id

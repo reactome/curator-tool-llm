@@ -440,8 +440,11 @@ class SessionService:
         s.draft, s.evidence = new, evidence.all()
         if self.resolver_factory:
             have = {(i.code, i.message) for i in s.issues}
-            s.issues += [i for i in iss.issues_from_notes('resolver', self.resolver_factory().resolve(s.draft))
-                         if (i.code, i.message) not in have]
+            resolver = self.resolver_factory()
+            notes = resolver.resolve(s.draft)
+            if hasattr(resolver, 'match_existing'):      # an edited entity, or a new set, may already be in Reactome
+                notes += resolver.match_existing(s.draft)
+            s.issues += [i for i in iss.issues_from_notes('resolver', notes) if (i.code, i.message) not in have]
         self.refresh(s)
         self._recheck_existing(s, keys or None)
         p.status, p.decided_by, p.decided_at = 'accepted', owner, time.time()

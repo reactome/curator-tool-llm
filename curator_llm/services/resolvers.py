@@ -8,11 +8,12 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, List, Optional, Tuple
 
-from curator_llm.models.reactome import (EwasSpec, ExistingRef, ModifiedResidueSpec, ReactomeDraft,
+from curator_llm.models.reactome import (DefinedSetSpec, EwasSpec, ExistingRef, ModifiedResidueSpec, ReactomeDraft,
                                          SimpleEntitySpec)
 from curator_llm.ports.external import OntologyClient, UniProtClient
 from curator_llm.ports.lookup import InstanceLookup
 from curator_llm.services.emitter import entity_display_name, sequence_symbol
+from curator_llm.services.orthology import default_ortholog_name, is_model_organism, reaction_organism, sync
 
 _COMPARTMENT_SYNONYMS = {'cytoplasm': 'cytosol', 'outer mitochondrial membrane': 'mitochondrial outer membrane',
                          'omm': 'mitochondrial outer membrane', 'mitochondrial matrix space': 'mitochondrial matrix'}
@@ -171,8 +172,36 @@ class Resolver:
                 self._note(f'{p.name}: compartment "{p.compartment_name}" not found in gk_central')
         if isinstance(p, EwasSpec):
             self._ewas(p)
+            self._ortholog(p)
         elif isinstance(p, SimpleEntitySpec):
             self._simple(p)
+
+    def _ortholog(self, p: EwasSpec):
+        """A model organism's molecule (mouse Smurf1) gets its human counterpart (SMURF1: the symbol the draft step
+        gave, else the same symbol in upper case), resolved as a human entity in the same compartment with the same
+        modified residues. The emitter infers the human reaction from it (services/orthology.py). Its notes are
+        prefixed with the model molecule's name, so they are listed with that entity."""
+        if not is_model_organism(p.species):
+            p.ortholog = None
+            return
+        if p.ortholog is None:
+            p.ortholog = EwasSpec(key=p.key, name=default_ortholog_name(p), molecule=p.molecule)
+        sync(p)
+        outer = getattr(self._tl, 'buf', None)
+        self._tl.buf = inner = []
+        try:
+            self._resolve_participant(p.ortholog)
+        finally:
+            self._tl.buf = outer
+        o = p.ortholog
+        for n in inner:
+            self._note(f'{p.name}: human counterpart {n}')
+        if not o.uniprot and o.molecule == 'protein':
+            self._note(f'{p.name}: no human ortholog found as {o.name}; set its human counterpart (ortholog) by hand')
+        if o.modifications:
+            sites = ', '.join(f'{m.residue or ""}{m.coordinate or ""}' for m in o.modifications)
+            self._note(f'{p.name}: the human {o.name} is given the same modified residues ({sites}); residue numbers '
+                       f'can differ between species, check them on the human sequence')
 
     def _resolve_catalyst(self, r):
         a = r.catalyst.activity
@@ -198,6 +227,8 @@ class Resolver:
                 self.notes += notes
                 if ref:
                     draft.publications[m] = ref
+        for r in draft.reactions:                        # a reaction of mouse molecules is a mouse reaction
+            r.species = reaction_organism(draft, r) or 'Homo sapiens'
         self.notes = list(dict.fromkeys(self.notes))     # the same finding for several entities reads once
         return self.notes
 
@@ -208,6 +239,10 @@ class Resolver:
         notes: List[str] = []
         find = getattr(self.lookup, 'find_unmodified_entity', None)
         for p in draft.participants.values():
+            if isinstance(p, EwasSpec):
+                sync(p)                       # a human counterpart is where its model organism's molecule is
+        humans = [p.ortholog for p in draft.participants.values() if isinstance(p, EwasSpec) and p.ortholog]
+        for p in list(draft.participants.values()) + humans:
             if p.existing is not None or p.compartment is None or not isinstance(p, (EwasSpec, SimpleEntitySpec)):
                 continue
             classes = ['EntityWithAccessionedSequence'] if isinstance(p, EwasSpec) else ['SimpleEntity']
@@ -222,6 +257,37 @@ class Resolver:
             if hit is not None:
                 p.existing = hit
                 notes.append(f'{p.name}: uses the existing Reactome instance {hit.display_name} (dbId {hit.db_id})')
+        notes += self._match_sets(draft)
+        return notes
+
+    def _match_sets(self, draft: ReactomeDraft) -> List[str]:
+        """A DefinedSet whose members all exist reuses the Reactome set with exactly those members, whatever its name
+        ("Smurf1/2" is Reactome's "Smurf1/2 [cytosol]"); for a set of a model organism's molecules, the human set of
+        their orthologs is recorded too ("SMURF [cytosol]"), for the human set the emitter infers."""
+        find = getattr(self.lookup, 'find_set_by_members', None)
+        if find is None:
+            return []
+        notes: List[str] = []
+        P = draft.participants
+        for p in P.values():
+            if not isinstance(p, DefinedSetSpec):
+                continue
+            members = [P.get(m) for m in p.members]
+            if len(members) < 2 or any(m is None for m in members):
+                continue
+            if p.existing is None and all(m.existing is not None for m in members):
+                hit = _ref(self._call('Reactome graph', find, [m.existing.db_id for m in members]))
+                if hit is not None:
+                    p.existing = hit
+                    notes.append(f'{p.name}: uses the existing Reactome set {hit.display_name} (dbId {hit.db_id}), '
+                                 f'which has exactly these members')
+            humans = [m.ortholog for m in members if isinstance(m, EwasSpec) and m.ortholog is not None]
+            if p.ortholog_existing is None and len(humans) == len(members) and all(h.existing for h in humans):
+                hit = _ref(self._call('Reactome graph', find, [h.existing.db_id for h in humans]))
+                if hit is not None:
+                    p.ortholog_existing = hit
+                    notes.append(f'{p.name}: human counterpart: uses the existing Reactome set {hit.display_name} '
+                                 f'(dbId {hit.db_id})')
         return notes
 
     def _graph_accession(self, name: str, species: str = 'Homo sapiens') -> Optional[str]:
