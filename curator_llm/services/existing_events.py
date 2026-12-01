@@ -71,9 +71,8 @@ def find_existing(draft: ReactomeDraft, pmid: Union[None, str, Sequence[str]], e
                                     f'{"PMID " + pmids[0] if len(pmids) == 1 else "these papers (PMID " + ", ".join(pmids) + ")"}: {names}'))
     if not hasattr(events, 'defining'):
         return [], issues + [Issue(source='existing', severity='warning', code='existing_check_unavailable',
-                                   message='Reactome\'s defining attributes are not available (curator-tool-ws is not '
-                                           'configured: WS_BASE_URL, WS_USERNAME, WS_PASSWORD), so reactions were not '
-                                           'compared with Reactome')]
+                                   message='Reactome\'s defining attributes are not available (no curator-tool-ws), '
+                                           'so reactions were not compared with Reactome')]
     emitted = emit_user_instances(draft)
     g = Graph(events, emitted.user_instances['newInstances'])
     try:

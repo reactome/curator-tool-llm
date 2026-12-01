@@ -25,15 +25,30 @@ class DefiningEvents:
     def defining(self, class_name: str) -> List[AttrDef]:
         return self.definitions.defining(class_name)
 
+    @property
+    def primed(self) -> bool:
+        return getattr(self.definitions, 'primed', True)
+
+    def prime(self, token: str) -> bool:
+        """Read the defining attributes from curator-tool-ws with a curator's token (the REST service, on the first
+        request it verifies)."""
+        prime = getattr(self.definitions, 'prime', None)
+        return prime(token) if prime else True
+
 
 def build_events(graph):
-    """The graph with ws's defining attributes, logging in to curator-tool-ws with the service account (WS_BASE_URL,
-    WS_USERNAME, WS_PASSWORD), for the service's background jobs and the command line alike. Without the account: the
-    graph alone, and the check reports that it could not compare."""
-    user, pwd = os.getenv('WS_USERNAME'), os.getenv('WS_PASSWORD')
-    if not (user and pwd):
-        return graph
-    from curator_llm.adapters.ws_login import WsLoginTokenGetter
+    """The graph with ws's defining attributes. The service reads them with the token of the curator who calls it
+    (`prime`, from the API's authentication); the command line reads what the service saved
+    (WS_DEFINITIONS_FILE, default data/ws_defining_attributes.json), or logs in itself when WS_USERNAME / WS_PASSWORD
+    are set."""
     from curator_llm.adapters.ws_schema import WsDefiningAttributes
+    from curator_llm.services.defining_compare import STRUCTURAL
     base = os.getenv('WS_BASE_URL', 'http://localhost:9090')
-    return DefiningEvents(graph, WsDefiningAttributes(base, WsLoginTokenGetter(base, user, pwd)))
+    user, pwd = os.getenv('WS_USERNAME'), os.getenv('WS_PASSWORD')
+    token_getter = None
+    if user and pwd:
+        from curator_llm.adapters.ws_login import WsLoginTokenGetter
+        token_getter = WsLoginTokenGetter(base, user, pwd)
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+    cache = os.getenv('WS_DEFINITIONS_FILE', os.path.join(root, 'data', 'ws_defining_attributes.json'))
+    return DefiningEvents(graph, WsDefiningAttributes(base, token_getter, cache_file=cache, classes=sorted(STRUCTURAL)))

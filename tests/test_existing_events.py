@@ -156,7 +156,7 @@ def test_without_the_defining_attributes_nothing_is_compared_but_the_paper_is_st
         def events_citing(self, pmid):
             return [EXISTING]
     m, issues = find_existing(draft(), '1', NoDefinitions())
-    assert m == [] and any('WS_USERNAME' in i.message for i in issues)
+    assert m == [] and any('curator-tool-ws' in i.message for i in issues)
 
 
 def test_graph_down_is_an_issue_not_an_error():
@@ -207,7 +207,7 @@ def test_the_defining_attributes_are_read_from_ws_once_per_class():
                     {'name': 'name', 'definingType': 'UNDEFINED', 'properties': {}}]
 
             class Resp:
-                content = b'x'
+                status_code, content = 200, b'x'
                 def raise_for_status(self): pass
                 def json(self): return body
             return Resp()
@@ -217,3 +217,44 @@ def test_the_defining_attributes_are_read_from_ws_once_per_class():
     assert [(d.name, d.kind, d.reference) for d in got] == [('compartment', 'all', True), ('startCoordinate', 'all', False)]
     ws.defining('EntityWithAccessionedSequence')
     assert http.calls == [('http://ws/api/curation/getAttributes/EntityWithAccessionedSequence', 'Bearer tok')]
+
+
+def test_the_service_reads_the_definitions_once_with_the_first_curators_token_and_saves_them(tmp_path):
+    from fastapi.testclient import TestClient
+    from curator_llm.adapters.reactome_events import DefiningEvents
+    from curator_llm.adapters.sessions_memory import InMemorySessionStore
+    from curator_llm.adapters.ws_schema import DefinitionsUnavailable, WsDefiningAttributes
+    from curator_llm.api.app import create_app
+    from tests.fakes.ports import FakeAuthProvider, SyncJobRunner
+    from tests.test_edit_api import H, TOKENS
+
+    class Http:
+        def __init__(self):
+            self.calls = []
+
+        def get(self, url, timeout=None, headers=None):
+            self.calls.append((url.rsplit('/', 1)[-1], headers['Authorization']))
+            body = [{'name': 'input', 'definingType': 'ALL_DEFINING',
+                     'properties': {'attributeClasses': [{'valueTypeDatabaseObject': True}]}}]
+
+            class R:
+                status_code, content = 200, b'x'
+                def raise_for_status(self): pass
+                def json(self): return body
+            return R()
+    http, cache = Http(), str(tmp_path / 'defs.json')
+    defs = WsDefiningAttributes('http://ws', None, session=http, cache_file=cache, classes=['Reaction', 'Complex'])
+    try:
+        defs.defining('Reaction')                       # no token yet, no file: cannot read them
+        assert False
+    except DefinitionsUnavailable:
+        pass
+    events = DefiningEvents(FakeEvents(), defs)
+    c = TestClient(create_app(FakeAuthProvider(TOKENS), InMemorySessionStore(), SyncJobRunner(), None, events=events))
+    c.get('/api/llm/sessions', headers=H())
+    c.get('/api/llm/sessions', headers=H())
+    assert sorted(x[0] for x in http.calls) == ['Complex', 'Reaction'] and all(x[1].startswith('Bearer ') for x in http.calls)
+    assert [d.name for d in events.defining('Reaction')] == ['input']
+    # the command line, with no token: what the service saved
+    later = WsDefiningAttributes('http://ws', None, session=Http(), cache_file=cache)
+    assert [(d.name, d.kind, d.reference) for d in later.defining('Reaction')] == [('input', 'all', True)]

@@ -1,6 +1,7 @@
 """FastAPI app factory. Auth is a router-level dependency, so no route can be added without it, and
 every session read goes through the owner check in the store."""
 import dataclasses
+import logging
 import json
 import os
 import re
@@ -29,11 +30,26 @@ def current_user(request: Request) -> AuthUser:
     token = header[7:].strip() if header.startswith('Bearer ') else ''
     provider: AuthProvider = request.app.state.auth
     try:
-        return provider.verify(token)
+        user = provider.verify(token)
     except ForbiddenError as e:
         raise HTTPException(403, str(e))
     except AuthError as e:
         raise HTTPException(401, str(e))
+    _prime_definitions(request.app, token)
+    return user
+
+
+def _prime_definitions(app, token: str) -> None:
+    """The existing-reaction check needs Reactome's defining attributes from curator-tool-ws, which answers only an
+    authenticated request: read them once, with the token of the first curator the service verifies (it has no account
+    of its own). Never fails the request."""
+    events = getattr(app.state, 'events', None)
+    if events is None or getattr(events, 'primed', True) or not hasattr(events, 'prime'):
+        return
+    try:
+        events.prime(token)
+    except Exception as e:
+        logging.getLogger(__name__).warning('could not read the defining attributes from curator-tool-ws: %s', e)
 
 
 def equation(draft, r) -> str:
@@ -134,6 +150,7 @@ def create_app(auth: AuthProvider, store: Optional[SessionStore] = None, jobs: O
         app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_credentials=True,
                            allow_methods=['*'], allow_headers=['Authorization', 'Content-Type'])
     app.state.auth = auth
+    app.state.events = events          # its defining attributes are read with the first curator's token (_prime_definitions)
     service = (SessionService(store, jobs, pipeline, resolver_factory, events, qa_model=qa_model or chat_model,
                               auto_qa=auto_qa) if store and jobs and pipeline else None)
     app.state.service, app.state.store, app.state.jobs = service, store, jobs
