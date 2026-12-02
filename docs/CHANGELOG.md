@@ -4,27 +4,6 @@ Changes to the assistant that drafts Reactome annotations from papers (curator-t
 the curator tool), newest first. Each release says what changes for curators, then, under **For administrators**, what
 to do when deploying it.
 
-## Next release
-
-### Inferred human reactions are loaded and shown
-- **Loading**: checking a mouse (or other model-organism) reaction and loading it into staged instances now also loads
-  the human reaction inferred from it. Before, only the mouse reaction was loaded, and when every reaction was loaded
-  the pathway arrived without its human reactions.
-- **Reaction panel**: a model-organism reaction now has a section **"Human reaction inferred from it"**, with the
-  human reaction's name and everything loading creates for it (human proteins, complexes, sets), under "As Reactome
-  instances".
-- **Reaction list**: such reactions carry a small label, e.g. **"Mouse → human"**; its tooltip names the human
-  reaction.
-
-### Accepting a suggested fix is faster
-Accepting a fix or an edit (for example, setting a compartment such as "plasma membrane") now looks up identifiers again
-only for what the fix changed, not for the whole annotation. On the 23-reaction mouse paper (PMID 24925320) this took
-about 14 seconds and now takes about 2.
-
-### For administrators
-- Deploy both curator-tool-llm and curator-tool-frontend: the front end needs the species and inferred reaction the
-  service now lists with each reaction (an older service simply shows neither).
-
 ## 2026-12-01 (deployed 2026-12-01)
 
 Everything since the 2026-11-15 release.
@@ -69,6 +48,21 @@ look only at which proteins took part, so almost every reaction involving a comm
   membrane] in Reactome: differs in compartment"*.
 - Far fewer, more useful matches: on PMID 24925320, 62 match or similar notices became 22.
 
+### Inferred human reactions are loaded and shown
+- **Loading**: checking a mouse (or other model-organism) reaction and loading it into staged instances now also loads
+  the human reaction inferred from it. Before, only the mouse reaction was loaded, and when every reaction was loaded
+  the pathway arrived without its human reactions.
+- **Reaction panel**: a model-organism reaction now has a section **"Human reaction inferred from it"**, with the
+  human reaction's name and everything loading creates for it (human proteins, complexes, sets), under "As Reactome
+  instances".
+- **Reaction list**: such reactions carry a small label, e.g. **"Mouse → human"**; its tooltip names the human
+  reaction.
+
+### Accepting a suggested fix is faster
+Accepting a fix or an edit (for example, setting a compartment such as "plasma membrane") now looks up identifiers again
+only for what the fix changed, not for the whole annotation. On the 23-reaction mouse paper (PMID 24925320) this took
+about 14 seconds and now takes about 2.
+
 ### Other improvements
 - New notices for a reaction that mixes mouse and human molecules, and for a human reaction backed only by mouse
   experiments.
@@ -103,6 +97,8 @@ look only at which proteins took part, so almost every reaction involving a comm
 - No new Python packages. Restart the service after deploying (`../manage-apps.sh stop llm` / `start llm`).
 - Results saved for replay mode before this release have neither sets nor conditions; run a paper again to get them.
 - Re-check an older annotation against Reactome with `POST /sessions/{id}/existing/check`.
+- Deploy both curator-tool-llm and curator-tool-frontend: the front end needs the species and inferred reaction the
+  service now lists with each reaction (an older service simply shows neither).
 
 ## 2026-11-15
 
