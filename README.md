@@ -531,7 +531,9 @@ preprint (`--no-preprints` to skip those); a downloaded PDF is used only when it
 title, and is saved as `<PMID>.pdf` in the PDF folder. PMC's and Europe PMC's web pages are never downloaded (PMC
 forbids scripts fetching articles from its website), and most publishers refuse a script, so the rest are listed in
 `pdf_to_download.tsv` with the publisher and why each failed. Download those by hand under the name given and run
-again. Column names can be changed
+again; `scripts/download_by_hand.sh pdf_to_download.tsv --pdf-dir pdf` helps: it opens the papers' pages in the browser
+10 at a time (`--batch`) and moves each PDF you download (watching `~/Downloads`, `--downloads`) into the PDF folder as
+`<PMID>.pdf`, once its DOI or title shows it is one of them. Column names can be changed
 (`--pmid-column`, `--pmcid-column`, `--pdf-column`, `--id-column`).
 
 ```bash
