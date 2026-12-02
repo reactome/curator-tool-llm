@@ -486,6 +486,56 @@ def jobs_of(papers: List[Paper], group_by: Optional[str]) -> List[tuple]:
     return [(re.sub(r'[^A-Za-z0-9]+', '_', g).strip('_') or 'none', ps) for g, ps in groups.items()]
 
 
+def _paper_id(source: str) -> str:
+    """'PMID:123' -> '123'; a PDF's file name -> its name without .pdf ('123.pdf' -> '123', as PDFs are named by PMID)."""
+    source = (source or '').strip()
+    if source.upper().startswith('PMID:'):
+        return source.split(':', 1)[1].strip()
+    return os.path.splitext(os.path.basename(source))[0]
+
+
+def reuse_finished(jobs: List[tuple], dirs: List[str], out_dir: str, say: Callable[[str], None]) -> int:
+    """--reuse DIR: an annotation not yet finished in `out_dir` whose papers (by PMID, or a PDF named by it) are exactly
+    those of a finished one (complete, or no reactions) in DIR gets that one's result files, copied under its own name,
+    so it is not run again. Its progress file says where it came from, and the summary counts no cost for it. Returns
+    how many were reused."""
+    import glob
+    import json
+    import shutil
+    from curator_llm.cli import COMPLETE, EMPTY, read_progress
+    found: Dict[frozenset, tuple] = {}
+    for d in dirs:
+        for path in sorted(glob.glob(os.path.join(os.path.abspath(d), '*.progress.json'))):
+            try:
+                pr = json.load(open(path))
+            except (OSError, ValueError):
+                continue
+            ids = frozenset(_paper_id(x.get('source', '')) for x in pr.get('papers') or [])
+            if pr.get('status') in (COMPLETE, EMPTY) and ids and '' not in ids:
+                found.setdefault(ids, (os.path.dirname(path), os.path.basename(path)[:-len('.progress.json')]))
+    n = 0
+    for name, ps in jobs:
+        done = read_progress(out_dir, name)
+        if done and done.get('status') in (COMPLETE, EMPTY):
+            continue
+        hit = found.get(frozenset(p.pmid or _paper_id(p.source) for p in ps))
+        if not hit or os.path.abspath(hit[0]) == os.path.abspath(out_dir):
+            continue
+        src_dir, old = hit
+        os.makedirs(out_dir, exist_ok=True)
+        for f in glob.glob(os.path.join(src_dir, glob.escape(old) + '.*')):
+            shutil.copy2(f, os.path.join(out_dir, name + os.path.basename(f)[len(old):]))
+        path = os.path.join(out_dir, f'{name}.progress.json')
+        pr = json.load(open(path))
+        pr.update(name=name, reused_from=os.path.join(src_dir, old))
+        with open(path, 'w') as f:
+            json.dump(pr, f, indent=2)
+        n += 1
+    if n:
+        say(f'[reuse] {n} annotation(s) copied from earlier runs ({", ".join(dirs)}); they are not run again')
+    return n
+
+
 USAGE_COLUMNS = ['calls', 'input tokens', 'output tokens', 'cache read tokens', 'cache write tokens', 'cost USD']
 
 
@@ -521,7 +571,8 @@ def write_summary(path: str, papers: List[Paper], name_of: Dict[str, str], out_d
                 prog[name]['_usage'] = cost_of_steps((sess.get('usage') or {}).get('steps') or []) if sess else None
             pr = prog.get(name, {})
             mine = next((x for x in pr.get('papers', []) if x.get('source') == p.source), {})
-            u = pr.get('_usage') if name not in seen else None          # an annotation's usage counts once
+            # an annotation's usage counts once, and not at all when it was copied from an earlier run (--reuse)
+            u = pr.get('_usage') if name not in seen and not pr.get('reused_from') else None
             seen.add(name)
             if u:
                 for k in keys:
@@ -531,7 +582,8 @@ def write_summary(path: str, papers: List[Paper], name_of: Dict[str, str], out_d
                 unpriced |= set(u['unpriced'])
             w.writerow([p.row, p.pmid or '', p.pmcid or '',
                         ('PDF ' + os.path.basename(p.pdf) + (f' ({p.pdf_note})' if p.pdf_note else '')) if p.pdf else (p.via or 'PMC'),
-                        p.text, name, pr.get('status', 'not run' if not p.problem else 'skipped'),
+                        p.text, name, pr.get('status', 'not run' if not p.problem else 'skipped')
+                        + (' (reused)' if pr.get('reused_from') else ''),
                         mine.get('state', ''), p.problem or mine.get('reason', ''), pr.get('_n', '')]
                        + ([u['calls'], u['input_tokens'], u['output_tokens'], u['cache_read_tokens'],
                            u['cache_write_tokens'], f"{u['usd']:.4f}"] if u else [''] * len(USAGE_COLUMNS))
@@ -671,6 +723,8 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
                     'its chunks and papers in parallel, so 2-3 is plenty)')
     ap.add_argument('--no-qa', action='store_true', help='skip the model QA review of each reaction')
     ap.add_argument('--force', action='store_true', help='redo everything, even what finished before')
+    ap.add_argument('--reuse', action='append', metavar='DIR', help='results folder of an earlier run (repeatable): a '
+                    'paper finished there is copied, not run again (matched by PMID, or a PDF named by it)')
     ap.add_argument('--list', action='store_true', help='show what would be done, change nothing')
     ap.add_argument('--download-only', action='store_true', help='fetch the PMC full text, do not annotate')
     a = ap.parse_args(argv)
@@ -739,6 +793,8 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
                    None if a.hierarchy else a.group_by)
     os.makedirs(out_dir, exist_ok=True)
     name_of = {p.row: name for name, ps in jobs for p in ps}
+    if a.reuse and not a.force:
+        reuse_finished(jobs, a.reuse, out_dir, say)
     if a.download_only:
         write_summary(os.path.join(out_dir, 'summary.tsv'), papers, name_of, out_dir, a.group_by)
         return 0

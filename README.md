@@ -545,7 +545,9 @@ scripts/annotate_spreadsheet.sh papers.xlsx --group-by "Drug(s)"   # one merged 
 Results go to `annotations/` next to the spreadsheet (`--out`): each annotation's result files (named
 `<row>_pmid<PMID>`, in sheet order) and `summary.tsv`, one line per spreadsheet row: PDF or PMC, whether the full text
 came, the annotation, how its run ended (`complete`, `no_reactions`, `partial`, `failed`), the paper's state and the
-number of reactions. It resumes like the command line (see above): run the same command again after a stop. `--owner
+number of reactions. It resumes like the command line (see above): run the same command again after a stop. `--reuse DIR` (repeatable) takes
+papers finished in an earlier run's results folder instead of running them again: matched by PMID (or a PDF named by
+it), copied under this run's names, and shown as `(reused)` in the summary, without cost. `--owner
 USER` adds each annotation to that curator's annotations for the front-end. PMC sometimes gives only an article's
 metadata ("the publisher does not allow downloading of the full text in XML form"): such rows say so in the summary;
 add their PDF to the spreadsheet to annotate them.

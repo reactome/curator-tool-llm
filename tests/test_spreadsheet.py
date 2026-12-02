@@ -298,3 +298,28 @@ def test_known_pmcids_are_answered_locally_and_lookups_are_remembered(tmp_path, 
     assert asked == [['7', '8']]                                           # only what was not known
     assert f.resolve_pmcids(['7']) == {'7': 'PMC7'} and asked == [['7', '8']]   # remembered
     assert '8' not in f.known_pmcids()                                     # a "none" is never remembered
+
+
+def test_reuse_copies_papers_finished_in_an_earlier_run_and_counts_no_cost(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv('PMC_CACHE_DIR', 'restored-after-the-test')
+    sheet = folder(tmp_path)
+    old = tmp_path / 'old'
+    main([sheet, '--no-qa', '--rows', '1-2', '--out', str(old)], pipeline=FakePipeline(),
+         fetcher=Fetcher(tmp_path / 'PMC'), say=lambda m: None)
+    # the earlier run named them otherwise (another numbering): the paper decides, not the name
+    for f in os.listdir(old):
+        if f.startswith('001_'):
+            os.rename(old / f, old / f.replace('001_', '017_'))
+    pipe, lines = FakePipeline(), []
+    main([sheet, '--no-qa', '--rows', '1-4', '--out', str(tmp_path / 'new'), '--reuse', str(old)], pipeline=pipe,
+         fetcher=Fetcher(tmp_path / 'PMC'), say=lines.append)
+    assert len(pipe.calls) == 1                                  # row 4 only: 1 (PMC) and 2 (PDF) reused, 3 has no text
+    assert any('[reuse] 2 annotation(s)' in m for m in lines)
+    new = tmp_path / 'new'
+    pr = json.load(open(new / '001_pmid39478230.progress.json'))
+    assert pr['name'] == '001_pmid39478230' and pr['reused_from'].endswith('017_pmid39478230')
+    assert os.path.isfile(new / '002_pmid33355179.annotation.json')
+    rows = {r['row']: r for r in csv.DictReader(open(new / 'summary.tsv'), delimiter='\t')}
+    assert rows['1']['run'] == 'complete (reused)' and rows['1']['cost USD'] == '' and rows['4']['run'] == 'complete'
+    assert rows['TOTAL']['annotation'] == '1 annotation(s)'      # only what this run spent
