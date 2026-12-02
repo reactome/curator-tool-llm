@@ -380,7 +380,9 @@ if __name__ == '__main__':
     # Triage every PMID/PMCID in ONE ID Converter request before extracting anything:
     # a paper PMC has no full text for can never enter this pipeline, so report it as a
     # miss up front instead of discovering it paper-by-paper. Local PDFs bypass this.
-    ids = [p for p in papers if fetcher.is_pmid(p) or fetcher.is_pmcid(p)]
+    # A PMID whose full text is already on disk (a publisher's, converted to JATS) needs no PMC: load_source reads it.
+    ids = [p for p in papers if (fetcher.is_pmid(p) or fetcher.is_pmcid(p))
+           and not (fetcher.is_pmid(p) and fetcher.read_fulltext_cache(p))]
     try:
         triage = fetcher.triage_pmids(ids) if ids else {'hits': {}, 'misses': {}}
     except requests.RequestException as e:   # no network: every PMID is incomplete, to be tried again

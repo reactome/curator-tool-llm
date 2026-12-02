@@ -143,8 +143,21 @@ def test_list_changes_nothing_and_a_bad_row_sets_the_exit_code(tmp_path, monkeyp
 
 
 # ── a PDF where PMC has no text ──────────────────────────────────────────────
+def pdf_bytes(*lines):
+    """A real PDF (the downloads are opened and checked to be the paper) with these lines on page 1."""
+    import pymupdf
+    doc = pymupdf.open()
+    page = doc.new_page()
+    for i, line in enumerate(lines):
+        page.insert_text((50, 72 + 20 * i), line, fontsize=11)
+    body = doc.tobytes()
+    return body + b'%' + b' ' * max(0, 10_100 - len(body))      # over the 10 kB a real article always is
+
+
 class Http:
-    """Unpaywall and the PDF hosts: one repository copy for 10.1/ok, a publisher that refuses for 10.1/blocked."""
+    """Unpaywall, OpenAlex and the PDF hosts: 10.1000/ok has a repository copy (Unpaywall); 10.1000/blocked only a publisher
+    that refuses; 10.1000/oa a published copy on OpenAlex that is another paper, then a preprint of the right one; 10.1000/pmc
+    only PMC and Europe PMC pages, which a script must not download."""
 
     def __init__(self):
         self.urls = []
@@ -154,11 +167,24 @@ class Http:
         import types
         if 'api.unpaywall.org' in url:
             doi = url.split('/v2/')[1]
-            locs = {'10.1/ok': [{'url_for_pdf': 'https://www.biorxiv.org/x.pdf', 'version': 'acceptedVersion'}],
-                    '10.1/blocked': [{'url_for_pdf': 'https://ashpublications.org/x.pdf', 'version': 'publishedVersion'}]}
+            locs = {'10.1000/ok': [{'url_for_pdf': 'https://www.biorxiv.org/x.pdf', 'version': 'acceptedVersion'}],
+                    '10.1000/blocked': [{'url_for_pdf': 'https://ashpublications.org/x.pdf', 'version': 'publishedVersion'}],
+                    '10.1000/pmc': [{'url_for_pdf': 'https://pmc.ncbi.nlm.nih.gov/articles/PMC1/pdf/a.pdf',
+                                  'version': 'publishedVersion'}]}
             return types.SimpleNamespace(json=lambda: {'oa_locations': locs.get(doi, [])})
+        if 'api.openalex.org' in url:
+            doi = url.split('doi:')[1]
+            locs = {'10.1000/oa': [{'pdf_url': 'https://repo.org/preprint.pdf', 'version': 'submittedVersion'},
+                                {'pdf_url': 'https://journal.org/wrong.pdf', 'version': 'publishedVersion'}],
+                    '10.1000/pmc': [{'pdf_url': 'https://europepmc.org/articles/PMC1?pdf=render', 'version': 'publishedVersion'}]}
+            return types.SimpleNamespace(json=lambda: {'locations': locs.get(doi, []),
+                                                       'primary_location': {'source': {'host_organization_name': 'ASH'}}})
         if 'biorxiv' in url:
-            return types.SimpleNamespace(status_code=200, content=b'%PDF-1.5 ' + b'x' * 20000)
+            return types.SimpleNamespace(status_code=200, content=pdf_bytes('Some title', 'doi: 10.1000/ok'))
+        if 'repo.org' in url:
+            return types.SimpleNamespace(status_code=200, content=pdf_bytes('Venetoclax and NOXA in AML cells', 'preprint'))
+        if 'journal.org' in url:
+            return types.SimpleNamespace(status_code=200, content=pdf_bytes('An unrelated paper', 'doi: 10.9999/other'))
         return types.SimpleNamespace(status_code=403, content=b'<html>Just a moment...</html>')
 
 
@@ -171,18 +197,60 @@ def test_a_pdf_named_by_pmid_in_the_folder_is_used_without_naming_it_in_the_shee
 
 def test_an_open_access_copy_is_downloaded_where_pmc_has_no_text_and_the_rest_are_listed(tmp_path):
     from curator_llm.spreadsheet import fetch_missing_pdfs, write_to_download
-    a = Paper(row='26', pmid='30623427', pmcid='PMC8852851', doi='10.1/ok', text='no full text: ...')
-    b = Paper(row='6', pmid='33824975', pmcid='PMC8138548', doi='10.1/blocked', text='no full text: ...', title='T')
-    c = Paper(row='1', pmid='39478230', pmcid='PMC11618090', doi='10.1/x', text='downloaded')       # has text: not asked
+    a = Paper(row='26', pmid='30623427', pmcid='PMC8852851', doi='10.1000/ok', text='no full text: ...')
+    b = Paper(row='6', pmid='33824975', pmcid='PMC8138548', doi='10.1000/blocked', text='no full text: ...', title='T')
+    c = Paper(row='1', pmid='39478230', pmcid='PMC11618090', doi='10.1000/x', text='downloaded')       # has text: not asked
     http = Http()
     still = fetch_missing_pdfs([a, b, c], str(tmp_path / 'pdf'), lambda m: None, 'me@example.org', http)
     assert a.pdf == str(tmp_path / 'pdf' / '30623427.pdf') and open(a.pdf, 'rb').read(4) == b'%PDF'
     assert a.pdf_note == 'downloaded from biorxiv.org, acceptedVersion' and still == [b]
-    assert not any('10.1/x' in u for u in http.urls)
+    assert not any('10.1000/x' in u for u in http.urls)
+    assert 'ashpublications.org: refused (403)' in b.text and b.publisher == 'ASH'
     write_to_download(str(tmp_path / 'todo.tsv'), still)
     import csv as _csv
     [row] = list(_csv.DictReader(open(tmp_path / 'todo.tsv'), delimiter='\t'))
-    assert row['save as'] == '33824975.pdf' and row['PMC page'].endswith('/PMC8138548/') and row['DOI link'] == 'https://doi.org/10.1/blocked'
+    assert row['save as'] == '33824975.pdf' and row['PMC page'].endswith('/PMC8138548/') and row['DOI link'] == 'https://doi.org/10.1000/blocked'
+    assert row['publisher'] == 'ASH' and 'refused' in row['why']
+
+
+def test_a_download_that_is_another_paper_is_refused_and_a_preprint_found_by_its_title(tmp_path):
+    from curator_llm.spreadsheet import fetch_missing_pdfs
+    p = Paper(row='3', pmid='111', doi='10.1000/oa', text='no full text', title='Venetoclax and NOXA in AML cells.')
+    still = fetch_missing_pdfs([p], str(tmp_path / 'pdf'), lambda m: None, None, Http())   # no email: OpenAlex only
+    assert still == [] and p.pdf_note == 'downloaded from repo.org, preprint'               # published copy tried first
+    q = Paper(row='3', pmid='111', doi='10.1000/oa', text='no full text', title='Venetoclax and NOXA in AML cells.')
+    still = fetch_missing_pdfs([q], str(tmp_path / 'pdf2'), lambda m: None, None, Http(), preprints=False)
+    assert still == [q] and 'journal.org: neither its DOI nor its title' in q.text
+
+
+def test_pmc_and_europe_pmc_pages_are_never_downloaded(tmp_path):
+    from curator_llm.spreadsheet import fetch_missing_pdfs
+    http = Http()
+    p = Paper(row='4', pmid='222', pmcid='PMC1', doi='10.1000/pmc', text='no full text')
+    assert fetch_missing_pdfs([p], str(tmp_path / 'pdf'), lambda m: None, 'me@example.org', http) == [p]
+    assert not any('ncbi.nlm.nih.gov' in u or 'europepmc.org' in u for u in http.urls)
+    assert 'no open-access copy known' in p.text
+
+
+def test_a_csv_is_read_and_where_keeps_the_chosen_tiers(tmp_path, monkeypatch):
+    from curator_llm.spreadsheet import parse_where, read_table, row_matches
+    path = tmp_path / 'corpus.csv'
+    path.write_text('Rank,Tier,PMID,PMCID,Title\n1,Tier 1,39478230,PMC11618090,"A, b"\n2,Tier 3,111,,X\n'
+                    '3,tier 2,30623427,PMC6436013,Y\n', encoding='utf-8-sig')
+    rows = read_table(str(path))
+    assert rows[0] == {'Rank': '1', 'Tier': 'Tier 1', 'PMID': '39478230', 'PMCID': 'PMC11618090', 'Title': 'A, b'}
+    where = parse_where(['tier=Tier 1, Tier 2'], list(rows[0]))
+    assert [r['Rank'] for r in rows if row_matches(r, where)] == ['1', '3']
+    try:
+        parse_where(['Nope=1'], list(rows[0]))
+        raise AssertionError('should refuse')
+    except ValueError as e:
+        assert 'Tier' in str(e)
+    monkeypatch.setenv('PMC_CACHE_DIR', 'restored-after-the-test')
+    lines = []
+    assert main([str(path), '--list', '--id-column', 'Rank', '--where', 'Tier=Tier 1,Tier 2'], say=lines.append) == 0
+    assert any(m.startswith('  001_pmid39478230') for m in lines) and any(m.startswith('  003_pmid30623427') for m in lines)
+    assert not any('pmid111' in m for m in lines)
 
 
 def test_a_paper_with_no_text_anywhere_is_listed_to_fetch_and_not_run(tmp_path, monkeypatch):

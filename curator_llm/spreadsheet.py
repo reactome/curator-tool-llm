@@ -83,6 +83,34 @@ def read_xlsx(path: str, sheet: Optional[str] = None) -> List[Dict[str, str]]:
     return [{h: (r[i] if i < len(r) else '') for i, h in enumerate(header) if h} for r in rows[1:]]
 
 
+def read_table(path: str, sheet: Optional[str] = None) -> List[Dict[str, str]]:
+    """The rows of an .xlsx (see read_xlsx), or of a .csv / .tsv file, as dicts keyed by the header row."""
+    if path.lower().endswith(('.csv', '.tsv')):
+        with open(path, newline='', encoding='utf-8-sig') as f:
+            rows = list(csv.DictReader(f, delimiter='\t' if path.lower().endswith('.tsv') else ','))
+        return [{k.strip(): (v or '').strip() for k, v in r.items() if k} for r in rows
+                if any((v or '').strip() for v in r.values() if isinstance(v, str))]
+    return read_xlsx(path, sheet)
+
+
+def parse_where(conditions: Optional[List[str]], header: List[str]) -> List[tuple]:
+    """--where "Tier=Tier 1,Tier 2" (repeatable) -> [(column, {values})]; a row is kept when every condition holds."""
+    out = []
+    for cond in conditions or []:
+        if '=' not in cond:
+            raise ValueError(f'--where {cond!r}: expected COLUMN=VALUE[,VALUE...]')
+        name, values = cond.split('=', 1)
+        col = find_column(header, name)
+        if col is None:
+            raise ValueError(f'--where: no column named {name.strip()!r}; the columns are {header}')
+        out.append((col, {v.strip().lower() for v in values.split(',') if v.strip()}))
+    return out
+
+
+def row_matches(row: Dict[str, str], where: List[tuple]) -> bool:
+    return all((row.get(col) or '').strip().lower() in values for col, values in where)
+
+
 # ── what each row becomes ────────────────────────────────────────────────────
 @dataclass
 class Paper:
@@ -97,6 +125,13 @@ class Paper:
     title: str = ''                # the paper's title (--title-column), for its pathway in --hierarchy
     doi: str = ''
     pdf_note: str = ''             # where an automatically found or downloaded PDF came from
+    publisher: str = ''            # from OpenAlex, for the list of papers to download by hand
+    via: str = ''                  # where the full text of a PMID came from when not PMC: 'Elsevier XML'
+
+    @property
+    def has_text(self) -> bool:
+        """Annotated from its PMID: PMC's full text, or a publisher's saved as <PMID>.xml in the PMC folder."""
+        return self.text in ('downloaded', 'cached') or bool(self.via)
 
     @property
     def source(self) -> str:
@@ -221,52 +256,209 @@ def download_pmc(papers: List[Paper], say: Callable[[str], None], fetcher=None) 
             say(f'[pmc] {k}/{len(todo)} papers checked')
 
 
-# ── a PDF where PMC has no text ──────────────────────────────────────────────
-def find_oa_pdf(doi: str, email: str, http=None) -> Optional[tuple]:
-    """(pdf bytes, where from) of a legal open-access copy Unpaywall knows for this DOI, or None. Only what a plain
-    request gets: publishers and PMC that ask a browser to prove itself first are left to a person."""
-    import requests
-    http = http or requests
-    try:
-        j = http.get(f'https://api.unpaywall.org/v2/{doi}', params={'email': email}, timeout=30).json()
-    except Exception:
-        return None
-    for loc in sorted(j.get('oa_locations') or [], key=lambda l: {'publishedVersion': 0, 'acceptedVersion': 1}.get(
-            l.get('version'), 2)):
-        url = loc.get('url_for_pdf')
-        if not url:
-            continue
-        try:
-            r = http.get(url, timeout=60, headers={'User-Agent': 'curator-tool-llm (mailto:%s)' % email})
-        except Exception:
-            continue
-        body = r.content if getattr(r, 'status_code', 200) == 200 else b''
-        if body.startswith(b'%PDF') and len(body) > 10_000:
-            host = re.sub(r'^www\.', '', re.sub(r'^https?://([^/]+).*', r'\1', url))
-            return body, f'{host}, {loc.get("version") or "unknown version"}'
-    return None
-
-
-def fetch_missing_pdfs(papers: List[Paper], pdf_folder: str, say: Callable[[str], None], email: Optional[str],
-                       http=None) -> List[Paper]:
-    """For every paper PMC has no text for: an open-access PDF through Unpaywall (by DOI), saved as <PMID>.pdf in
-    `pdf_folder` and used from now on. Returns the papers still without text."""
-    lacking = [p for p in papers if not p.pdf and not p.problem and p.text not in ('downloaded', 'cached')]
-    if not lacking:
-        return []
-    still = []
+# ── a publisher's full text where PMC has none ───────────────────────────────
+def fetch_publisher_text(papers: List[Paper], pmc_dir: str, say: Callable[[str], None], http=None) -> None:
+    """For every paper PMC has no text for whose publisher has a text-mining API this project can use (Elsevier, with
+    ELSEVIER_API_KEY): its full text as JATS, saved as <PMID>.xml in the PMC folder, where the extraction looks for a
+    PMID's text before asking PMC. Already saved: used without asking again."""
+    from curator_llm.adapters import elsevier
+    lacking = [p for p in papers if not p.pdf and not p.problem and not p.has_text and p.pmid]
     for p in lacking:
-        got = find_oa_pdf(p.doi, email, http) if (p.doi and email) else None
-        if got is None:
-            still.append(p)
+        path = os.path.join(pmc_dir, f'{p.pmid}.xml')
+        if os.path.isfile(path) and '<body' in open(path, encoding='utf-8').read():
+            p.via, p.text = 'Elsevier XML', 'no text in PMC; Elsevier full text (cached)'
+    todo = [p for p in lacking if not p.via and elsevier.is_elsevier(p.doi)]
+    if not todo:
+        return
+    if not elsevier.configured():
+        say(f'[elsevier] {len(todo)} Elsevier paper(s) PMC has no text for: set ELSEVIER_API_KEY in .env (and be on the '
+            f'institution\'s network or set ELSEVIER_INSTTOKEN) to fetch them')
+        return
+    say(f'[elsevier] fetching the full text of {len(todo)} Elsevier paper(s)')
+    got = 0
+    for p in todo:
+        xml, why = elsevier.fetch_xml(p.doi, http)
+        jats = elsevier.to_jats(xml) if xml else None
+        if jats is None:
+            note = why or 'Elsevier gave the abstract only (not subscribed, or not on the institution\'s network)'
+            p.text = f'{p.text}; {note}' if p.text else note
+            continue
+        os.makedirs(pmc_dir, exist_ok=True)
+        with open(os.path.join(pmc_dir, f'{p.pmid}.xml'), 'w', encoding='utf-8') as f:
+            f.write(jats)
+        p.via, p.text = 'Elsevier XML', 'no text in PMC; Elsevier full text (downloaded)'
+        got += 1
+        time.sleep(0.15)                         # Elsevier allows 10 requests a second
+    say(f'[elsevier] {got} of {len(todo)} full text(s) downloaded'
+        + ('' if got else '; none came: if that is unexpected, check you are on the institution\'s network (VPN)'))
+
+
+def fetch_publisher_pdfs(papers: List[Paper], pdf_folder: str, say: Callable[[str], None], http=None) -> None:
+    """For every paper still without text whose publisher gives subscribers a PDF through a text-mining API (Wiley, with
+    WILEY_TDM_TOKEN): the PDF, checked to be this paper (pdf_is_paper), saved as <PMID>.pdf in `pdf_folder`."""
+    from curator_llm.adapters import wiley
+    todo = [p for p in papers if not p.pdf and not p.problem and not p.has_text and wiley.is_wiley(p.doi)]
+    if not todo:
+        return
+    if not wiley.configured():
+        say(f'[wiley] {len(todo)} Wiley paper(s) without text: set WILEY_TDM_TOKEN in .env (and be on the '
+            f'institution\'s network) to fetch them')
+        return
+    say(f'[wiley] fetching the PDF of {len(todo)} Wiley paper(s)')
+    got = 0
+    for k, p in enumerate(todo):
+        if k:
+            time.sleep(wiley.PAUSE)
+        body, why = wiley.fetch_pdf(p.doi, http)
+        if body is not None:
+            ok, how = pdf_is_paper(body, p.doi, p.title)
+            if not ok:
+                body, why = None, f'Wiley API: {how}'
+        if body is None:
+            p.text = f'{p.text}; {why}' if p.text else why
             continue
         os.makedirs(pdf_folder, exist_ok=True)
         path = os.path.join(pdf_folder, f'{p.pmid or p.pmcid}.pdf')
         with open(path, 'wb') as f:
-            f.write(got[0])
-        p.pdf, p.pdf_note = path, f'downloaded from {got[1]}'
-        p.text = f'no XML in PMC; PDF downloaded from {got[1]}'
+            f.write(body)
+        p.pdf, p.pdf_note = path, 'downloaded from Wiley (TDM API)'
+        p.text = 'no text in PMC; PDF downloaded from Wiley (TDM API)'
+        got += 1
+    say(f'[wiley] {got} of {len(todo)} PDF(s) downloaded'
+        + ('' if got else '; none came: if that is unexpected, check you are on the institution\'s network (VPN)'))
+
+
+# ── a PDF where PMC has no text ──────────────────────────────────────────────
+# Where a script may legally fetch a copy: an open-access location Unpaywall or OpenAlex lists (publisher, repository,
+# preprint server). Never PMC's or Europe PMC's web pages: PMC forbids systematic downloading from its website (only its
+# APIs, which download_pmc uses), and a paper whose publisher withholds the XML is exactly such a case.
+_VERSION_RANK = {'publishedVersion': 0, 'acceptedVersion': 1, 'submittedVersion': 2}
+_NOT_FROM = re.compile(r'^https?://([^/]*\.)?(ncbi\.nlm\.nih\.gov|europepmc\.org)/', re.I)
+USER_AGENT = 'curator-tool-llm (Reactome curation; open-access full text)'
+
+
+def _host(url: str) -> str:
+    return re.sub(r'^www\.', '', re.sub(r'^https?://([^/]+).*', r'\1', url))
+
+
+def oa_locations(doi: str, email: Optional[str], http) -> tuple:
+    """([(pdf url, version)] best version first, publisher name) for a DOI, from Unpaywall (needs an email) and
+    OpenAlex. A lookup that fails counts as nothing found."""
+    found, publisher = [], ''
+    if email:
+        try:
+            j = http.get(f'https://api.unpaywall.org/v2/{doi}', params={'email': email}, timeout=30).json()
+            found += [(l.get('url_for_pdf'), l.get('version')) for l in j.get('oa_locations') or []]
+            publisher = j.get('publisher') or ''
+        except Exception:
+            pass
+    try:
+        j = http.get(f'https://api.openalex.org/works/doi:{doi}', params={'select': 'locations,primary_location'},
+                     timeout=30).json()
+        found += [(l.get('pdf_url'), l.get('version')) for l in j.get('locations') or []]
+        src = ((j.get('primary_location') or {}).get('source') or {})
+        publisher = src.get('host_organization_name') or publisher
+    except Exception:
+        pass
+    out, seen = [], set()
+    for url, version in sorted(found, key=lambda x: _VERSION_RANK.get(x[1], 3)):
+        if url and url not in seen and not _NOT_FROM.match(url):
+            seen.add(url)
+            out.append((url, version or 'unknown version'))
+    return out, publisher
+
+
+def pdf_is_paper(body: bytes, doi: str, title: str) -> tuple:
+    """(True, how) when the PDF's first two pages carry the paper's DOI or its title, else (False, why): a landing
+    page, a supplement or another paper must not be annotated in its place. A preprint is accepted by its title."""
+    from curator_llm.services.paper_identity import MIN_TITLE_SCORE, _norm, dois, title_candidates, title_score
+    try:
+        import pymupdf
+        doc = pymupdf.open(stream=body, filetype='pdf')
+    except Exception:
+        return False, 'not a readable PDF'
+    with doc:
+        if len(doc) == 0:
+            return False, 'an empty PDF'
+        pages = [doc[i].get_text() for i in range(min(2, len(doc)))]
+        if not ''.join(pages).strip():
+            return False, 'a PDF without text (a scan?)'
+        if doi and doi.lower() in (d.lower() for d in dois(pages)):
+            return True, 'DOI'
+        if title:
+            t = _norm(title)
+            if t and (t[:60] in _norm(' '.join(pages))
+                      or any(title_score(c, title) >= MIN_TITLE_SCORE for c in title_candidates(doc))):
+                return True, 'title'
+        return False, 'neither its DOI nor its title is on the first pages'
+
+
+def find_oa_pdf(doi: str, email: Optional[str], http=None, title: str = '', preprints: bool = True) -> tuple:
+    """(pdf bytes, where from) of a legal open-access copy of this paper, or (None, why not); also the publisher. Only
+    what a plain request gets: publishers that ask a browser to prove itself first are left to a person."""
+    import requests
+    http = http or requests
+    locs, publisher = oa_locations(doi, email, http)
+    if not preprints:
+        locs = [l for l in locs if l[1] != 'submittedVersion']
+    if not locs:
+        return None, 'no open-access copy known (Unpaywall, OpenAlex)', publisher
+    tried = []
+    for url, version in locs:
+        try:
+            r = http.get(url, timeout=60, headers={'User-Agent': USER_AGENT})
+            status = getattr(r, 'status_code', 200)
+            body = r.content if status == 200 else b''
+        except Exception as e:
+            tried.append(f'{_host(url)}: {type(e).__name__}')
+            continue
+        if not body.startswith(b'%PDF') or len(body) < 10_000:
+            tried.append(f'{_host(url)}: refused ({status})' if status != 200 else f'{_host(url)}: not a PDF')
+            continue
+        ok, how = pdf_is_paper(body, doi, title)
+        if not ok:
+            tried.append(f'{_host(url)}: {how}')
+            continue
+        label = {'submittedVersion': 'preprint'}.get(version, version)
+        return body, f'{_host(url)}, {label}', publisher
+    return None, 'open-access copies could not be fetched (' + '; '.join(tried) + ')', publisher
+
+
+def fetch_missing_pdfs(papers: List[Paper], pdf_folder: str, say: Callable[[str], None], email: Optional[str],
+                       http=None, preprints: bool = True, workers: int = 4) -> List[Paper]:
+    """For every paper PMC has no text for: an open-access PDF (by DOI) that is checked to be this paper, saved as
+    <PMID>.pdf in `pdf_folder` and used from now on. Returns the papers still without text, each with the reason."""
+    lacking = [p for p in papers if not p.pdf and not p.problem and not p.has_text]
+    if not lacking:
+        return []
+    say(f'[pdf] looking for open-access copies of {len(lacking)} paper(s) PMC has no text for')
+    lock = threading.Lock()
+    still: List[Paper] = []
+
+    def one(p: Paper):
+        if not p.doi:
+            got, why, publisher = None, 'no DOI', ''
+        else:
+            got, why, publisher = find_oa_pdf(p.doi, email, http, p.title, preprints)
+        p.publisher = publisher or p.publisher
+        if got is None:
+            p.text = f'{p.text}; {why}' if p.text else why
+            with lock:
+                still.append(p)
+            return
+        os.makedirs(pdf_folder, exist_ok=True)
+        path = os.path.join(pdf_folder, f'{p.pmid or p.pmcid}.pdf')
+        with open(path, 'wb') as f:
+            f.write(got)
+        p.pdf, p.pdf_note = path, f'downloaded from {why}'
+        p.text = f'no text in PMC; PDF downloaded from {why}'
         say(f'[pdf] row {p.row} (PMID {p.pmid}): {p.text} -> {path}')
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        list(pool.map(one, lacking))
+    order = {id(p): i for i, p in enumerate(lacking)}
+    still.sort(key=lambda p: order[id(p)])
+    say(f'[pdf] {len(lacking) - len(still)} of {len(lacking)} downloaded')
     return still
 
 
@@ -274,11 +466,11 @@ def write_to_download(path: str, papers: List[Paper]) -> None:
     """The papers a person has to fetch: where to get each, and the name to save it under in the pdf folder."""
     with open(path, 'w', newline='') as f:
         w = csv.writer(f, delimiter='\t')
-        w.writerow(['row', 'pmid', 'pmcid', 'save as', 'PMC page', 'DOI link', 'title', 'why'])
+        w.writerow(['row', 'pmid', 'pmcid', 'save as', 'PMC page', 'DOI link', 'publisher', 'title', 'why'])
         for p in papers:
             w.writerow([p.row, p.pmid or '', p.pmcid or '', f'{p.pmid or p.pmcid}.pdf',
                         f'https://pmc.ncbi.nlm.nih.gov/articles/{p.pmcid}/' if p.pmcid else '',
-                        f'https://doi.org/{p.doi}' if p.doi else '', p.title, p.text])
+                        f'https://doi.org/{p.doi}' if p.doi else '', p.publisher, p.title, p.text])
 
 
 # ── running the workflow ─────────────────────────────────────────────────────
@@ -338,7 +530,7 @@ def write_summary(path: str, papers: List[Paper], name_of: Dict[str, str], out_d
                 total['annotations'] += 1
                 unpriced |= set(u['unpriced'])
             w.writerow([p.row, p.pmid or '', p.pmcid or '',
-                        ('PDF ' + os.path.basename(p.pdf) + (f' ({p.pdf_note})' if p.pdf_note else '')) if p.pdf else 'PMC',
+                        ('PDF ' + os.path.basename(p.pdf) + (f' ({p.pdf_note})' if p.pdf_note else '')) if p.pdf else (p.via or 'PMC'),
                         p.text, name, pr.get('status', 'not run' if not p.problem else 'skipped'),
                         mine.get('state', ''), p.problem or mine.get('reason', ''), pr.get('_n', '')]
                        + ([u['calls'], u['input_tokens'], u['output_tokens'], u['cache_read_tokens'],
@@ -444,14 +636,18 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
     say = say or (lambda m: print(m, flush=True))
     ap = argparse.ArgumentParser(prog='annotate_spreadsheet', description=__doc__.split('\n\n')[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__.split('\n\n', 1)[1])
-    ap.add_argument('spreadsheet', help='the .xlsx file listing the papers')
+    ap.add_argument('spreadsheet', help='the .xlsx (or .csv / .tsv) file listing the papers')
     ap.add_argument('--sheet', help='the sheet to read (default: the first)')
     ap.add_argument('--pmid-column', default='PMID')
     ap.add_argument('--pmcid-column', default='PMCID')
     ap.add_argument('--pdf-column', default='PDF File Name')
     ap.add_argument('--doi-column', default='DOI', help='used to look for an open-access PDF when PMC has no text')
-    ap.add_argument('--no-pdf-download', action='store_true', help='do not look for open-access PDFs (Unpaywall) of '
-                    'papers PMC has no text for')
+    ap.add_argument('--no-pdf-download', action='store_true', help='do not look for open-access PDFs (Unpaywall, '
+                    'OpenAlex) of papers PMC has no text for')
+    ap.add_argument('--no-preprints', action='store_true', help='do not use a preprint (e.g. bioRxiv) when no published '
+                    'or accepted version can be downloaded')
+    ap.add_argument('--where', action='append', metavar='COLUMN=VALUE[,VALUE...]',
+                    help='only rows whose COLUMN is one of these values (repeatable): --where "Tier=Tier 1,Tier 2"')
     ap.add_argument('--id-column', default='#', help='the row-number column (default "#"; else the row\'s position)')
     ap.add_argument('--pdf-dir', help='where the PDFs are (default: next to the spreadsheet, and its pdf/ or PDF/ folder)')
     ap.add_argument('--pmc-dir', help='where PubMed Central full text is kept (default: PMC/ next to the spreadsheet)')
@@ -484,9 +680,11 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
     out_dir = os.path.abspath(a.out or os.path.join(sheet_dir, 'annotations'))
     os.environ['PMC_CACHE_DIR'] = pmc_dir          # before PubMedFetcher is imported; the subprocesses inherit it
     try:
-        rows = read_xlsx(a.spreadsheet, a.sheet)
-        papers = select(plan(rows, sheet_dir, a.pdf_dir, a.pmid_column, a.pmcid_column, a.pdf_column, a.id_column,
-                             a.group_by, a.title_column, a.doi_column), a.rows)
+        rows = read_table(a.spreadsheet, a.sheet)
+        where = parse_where(a.where, list(rows[0]) if rows else [])
+        papers = plan(rows, sheet_dir, a.pdf_dir, a.pmid_column, a.pmcid_column, a.pdf_column, a.id_column,
+                      a.group_by, a.title_column, a.doi_column)
+        papers = select([p for p, r in zip(papers, rows) if row_matches(r, where)], a.rows)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
         print(f'error: {e}', file=sys.stderr)
         return 2
@@ -505,6 +703,12 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
         return 0
 
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'reactome_llm'))
+    if fetcher is None:
+        # before PubMedFetcher is imported: it reads NCBI_EMAIL / PUBMED_API_KEY then, and the open-access lookup below
+        # uses UNPAYWALL_EMAIL / NCBI_EMAIL; .env wins over the shell, so this run's PMC folder is set again after it
+        from curator_llm.wiring import load_env
+        load_env()
+        os.environ['PMC_CACHE_DIR'] = pmc_dir
     os.makedirs(pmc_dir, exist_ok=True)
     say(f'[pmc] full text -> {pmc_dir}')
     download_pmc(papers, say, fetcher)
@@ -512,23 +716,26 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
     say('[pmc] ' + ', '.join(f'{sum(t == k for t in texts)} {k}' for k in ('downloaded', 'cached') if any(t == k for t in texts))
         + ''.join(f'; row {p.row} (PMID {p.pmid}): {p.text}' for p in papers
                   if p.text and p.text not in ('downloaded', 'cached')))
+    fetch_publisher_text(papers, pmc_dir, say)
     folders = pdf_folders(sheet_dir, a.pdf_dir)
     pdf_folder = folders[-1] if a.pdf_dir or len(folders) > 1 else os.path.join(sheet_dir, 'pdf')
+    fetch_publisher_pdfs(papers, pdf_folder, say)
     if not a.no_pdf_download:
         import PubMedFetcher as pf
         email = os.getenv('UNPAYWALL_EMAIL') or os.getenv('NCBI_EMAIL') or getattr(pf, 'EMAIL', None)
-        still = fetch_missing_pdfs(papers, pdf_folder, say, email)
+        still = fetch_missing_pdfs(papers, pdf_folder, say, email, preprints=not a.no_preprints)
     else:
-        still = [p for p in papers if not p.pdf and not p.problem and p.text not in ('downloaded', 'cached')]
+        still = [p for p in papers if not p.pdf and not p.problem and not p.has_text]
     todo_list = os.path.join(sheet_dir, 'pdf_to_download.tsv')
     if still:
         write_to_download(todo_list, still)
-        say(f'[pdf] {len(still)} paper(s) have no text PMC or an open-access copy will give a script (PMC and most '
-            f'publishers make a browser prove itself first). Download them by hand into {pdf_folder}, named as listed in '
-            f'{todo_list}, and run again: they are then picked up.')
+        say(f'[pdf] {len(still)} paper(s) have no text PMC or an open-access copy will give a script (most publishers '
+            f'make a browser prove itself first; PMC\'s web pages may not be downloaded by a script). Download them by '
+            f'hand into {pdf_folder}, named as listed in {todo_list} (it says why and who the publisher is), and run '
+            f'again: they are then picked up.')
     elif os.path.exists(todo_list):
         os.remove(todo_list)
-    jobs = jobs_of([p for p in papers if not p.problem and (p.pdf or p.text in ('downloaded', 'cached'))],
+    jobs = jobs_of([p for p in papers if not p.problem and (p.pdf or p.has_text)],
                    None if a.hierarchy else a.group_by)
     os.makedirs(out_dir, exist_ok=True)
     name_of = {p.row: name for name, ps in jobs for p in ps}

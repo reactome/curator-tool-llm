@@ -515,11 +515,23 @@ scripts/annotate_papers.sh --pmid-file pmids.txt --name big_run     # interrupte
 
 #### Papers listed in a spreadsheet
 
-`scripts/annotate_spreadsheet.sh` annotates the papers an `.xlsx` lists (first sheet, or `--sheet NAME`; no Excel
-library needed). Per row: the PDF named in the **PDF File Name** column when there is one (looked for next to the
+`scripts/annotate_spreadsheet.sh` annotates the papers an `.xlsx` (first sheet, or `--sheet NAME`; no Excel
+library needed) or a `.csv` lists; `--where "Tier=Tier 1,Tier 2"` (repeatable) keeps only the rows whose column has one
+of those values. Per row: the PDF named in the **PDF File Name** column when there is one (looked for next to the
 spreadsheet and in its `pdf/` or `PDF/` folder, or `--pdf-dir`), otherwise the **PMID**, read from PubMed Central. The
 PMC full text is downloaded into a `PMC/` folder next to the spreadsheet (`<PMCID>.xml`, from the **PMCID** column or
-looked up; `--pmc-dir` to change it) and the workflow reads it from there. Column names can be changed
+looked up; `--pmc-dir` to change it) and the workflow reads it from there. A PMCID is no promise of text: PMC gives only the
+metadata of many articles ("the publisher does not allow downloading of the full text in XML form"), so the download is
+checked for the article body. For a paper without text there, two publishers' text-mining APIs are used when their
+keys are in `.env`, from the institution's network (VPN): Elsevier (`ELSEVIER_API_KEY`, also Blood, JBC and JPET, which it
+hosts) gives the full text as XML, saved as `<PMID>.xml` in the PMC folder and read by PMID like PMC's own; Wiley
+(`WILEY_TDM_TOKEN`, also FASEB J) gives the PDF. Then an open-access copy is looked up by DOI in Unpaywall
+(needs `UNPAYWALL_EMAIL` or `NCBI_EMAIL`) and OpenAlex, the published version first, then the accepted manuscript, then a
+preprint (`--no-preprints` to skip those); a downloaded PDF is used only when its first pages carry the paper's DOI or
+title, and is saved as `<PMID>.pdf` in the PDF folder. PMC's and Europe PMC's web pages are never downloaded (PMC
+forbids scripts fetching articles from its website), and most publishers refuse a script, so the rest are listed in
+`pdf_to_download.tsv` with the publisher and why each failed. Download those by hand under the name given and run
+again. Column names can be changed
 (`--pmid-column`, `--pmcid-column`, `--pdf-column`, `--id-column`).
 
 ```bash

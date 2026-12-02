@@ -215,18 +215,21 @@ def fetch_jats(pmcid, use_cache=True):
 def read_fulltext_cache(pmid):
     """Return JATS XML for a PMID from FullTextResolver's data/fulltext_cache, or None.
 
+    Also <PMID>.xml in the PMC folder (CACHE_DIR): a publisher's full text converted to JATS, for a paper PMC has no
+    text for (curator_llm/spreadsheet.py, e.g. from Elsevier's API).
+
     None on a miss (no file, empty file, or body-less XML). The resolver only writes
     full-text hits, but validating <article>/<body> here guards against a partial or
     interrupted write that would otherwise reach section detection and fail there.
     """
-    path = os.path.join(FULLTEXT_CACHE_DIR, f'{pmid}.xml')
-    if not (os.path.isfile(path) and os.path.getsize(path) > 0):
-        return None
-    with open(path, encoding='utf-8') as f:
-        xml = f.read()
-    if '<article' not in xml or '<body' not in xml:
-        return None
-    return xml
+    for path in (os.path.join(FULLTEXT_CACHE_DIR, f'{pmid}.xml'), os.path.join(CACHE_DIR, f'{pmid}.xml')):
+        if not (os.path.isfile(path) and os.path.getsize(path) > 0):
+            continue
+        with open(path, encoding='utf-8') as f:
+            xml = f.read()
+        if '<article' in xml and '<body' in xml:
+            return xml
+    return None
 
 
 def fetch_abstract(pmid, use_cache=True, fallback_text=None):
