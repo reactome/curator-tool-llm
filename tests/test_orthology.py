@@ -183,3 +183,18 @@ def test_a_mouse_reaction_carries_its_species_and_qa_is_told_the_human_one_is_in
     assert [r.species for r in d.reactions] == ['Mus musculus', 'Mus musculus']
     prompt = qa._llm_prompt(d, d.reactions[0], {}, [])
     assert '"species": "Mus musculus"' in prompt and 'inferredFrom this one' in prompt
+
+
+def test_the_session_lists_each_mouse_reactions_inferred_human_reaction():
+    from curator_llm.api.app import reaction_refs
+    from curator_llm.models.session import Session
+    from curator_llm.services.session_service import SessionService
+    d = _mouse_draft()
+    Resolver(GraphLookup([]), UNIPROT).resolve(d)
+    s = Session(owner='u', draft=d, status='ready')
+    SessionService.refresh(s)
+    rows = reaction_refs(s, detail=True)
+    r1 = rows[0]
+    assert r1['species'] == 'Mus musculus' and r1['inferred']['name'] == 'SMURF1 binds PTCH1'
+    assert r1['inferred']['dbId'] == s.key_to_db_id['r1__human'] < 0 and r1['dbId'] != r1['inferred']['dbId']
+    assert 'equation' in r1 and 'equation' not in reaction_refs(s)[0]

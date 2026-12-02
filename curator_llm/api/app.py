@@ -52,6 +52,24 @@ def _prime_definitions(app, token: str) -> None:
         logging.getLogger(__name__).warning('could not read the defining attributes from curator-tool-ws: %s', e)
 
 
+def reaction_refs(s, detail: bool = False) -> List[Dict[str, Any]]:
+    """The draft's reactions as the front-end lists them. A reaction shown in a model organism names its species and
+    the human reaction inferred from it (`inferred`: its dbId among the exported instances and name), which is not a
+    reaction of the draft (services/orthology.py) but is loaded with it."""
+    from curator_llm.services.orthology import SUFFIX, reaction_organism
+    names = {i['dbId']: i.get('displayName', '') for i in (s.user_instances or {}).get('newInstances', [])}
+    out = []
+    for r in (s.draft.reactions if s.draft else []):
+        hid = s.key_to_db_id.get(r.key + SUFFIX)
+        row = {'key': r.key, 'name': r.name, 'dbId': s.key_to_db_id.get(r.key),
+               'species': reaction_organism(s.draft, r) or 'Homo sapiens',
+               'inferred': {'dbId': hid, 'name': names.get(hid, '')} if hid is not None else None}
+        if detail:
+            row.update({'evidenceIds': r.evidence_ids, 'equation': equation(s.draft, r)})
+        out.append(row)
+    return out
+
+
 def equation(draft, r) -> str:
     """'CDK1:Cyclin B -> CDK1(pTyr15):Cyclin B (catalyst WEE1)': tells apart reactions that share a name."""
     name = lambda k: draft.participants[k].name if k in draft.participants else k
@@ -337,9 +355,7 @@ def create_app(auth: AuthProvider, store: Optional[SessionStore] = None, jobs: O
         out.update({'focus': s.focus, 'error': s.error, 'qa': {k: v.model_dump() for k, v in s.qa.items()},
                     'papers': [p.model_dump() for p in s.papers] or [
                         PaperInfo(source=s.source, kind='pmid' if s.pmid else 'pdf', pmid=s.pmid, name=s.source).model_dump()],
-                    'reactions': [{'key': r.key, 'name': r.name, 'dbId': s.key_to_db_id.get(r.key),
-                                   'evidenceIds': r.evidence_ids, 'equation': equation(s.draft, r)}
-                                  for r in (s.draft.reactions if s.draft else [])]})
+                    'reactions': reaction_refs(s, detail=True)})
         return out
 
     @router.delete('/sessions/{session_id}', status_code=204)
@@ -414,9 +430,11 @@ def create_app(auth: AuthProvider, store: Optional[SessionStore] = None, jobs: O
             raise HTTPException(404, 'no such reaction')
         used = set(r.inputs + r.outputs + [g.regulator for g in r.regulations] + ([r.catalyst.entity] if r.catalyst else []))
         by_id = {e.id: e for e in s.evidence}
+        ref = next(x for x in reaction_refs(s) if x['key'] == key)
         return {'reaction': r, 'dbId': s.key_to_db_id.get(key),
                 'participants': {k: s.draft.participants[k] for k in used if k in s.draft.participants},
-                'evidence': [by_id[i] for i in r.evidence_ids if i in by_id]}
+                'evidence': [by_id[i] for i in r.evidence_ids if i in by_id],
+                'species': ref['species'], 'inferred': ref['inferred']}
 
     @router.get('/sessions/{session_id}/entities')
     def entities(session_id: str, user: AuthUser = Depends(current_user)):
@@ -535,7 +553,7 @@ def create_app(auth: AuthProvider, store: Optional[SessionStore] = None, jobs: O
         except ProposalError as e:
             raise HTTPException(409, str(e))
         return {'proposal': next(p for p in s.proposals if p.id == proposal_id),
-                'reactions': [{'key': r.key, 'name': r.name, 'dbId': s.key_to_db_id.get(r.key)} for r in s.draft.reactions],
+                'reactions': reaction_refs(s),
                 'nOpenIssues': sum(i.status == 'open' for i in s.issues)}
 
     @router.delete('/sessions/{session_id}/reactions/{key}')
@@ -551,7 +569,7 @@ def create_app(auth: AuthProvider, store: Optional[SessionStore] = None, jobs: O
         except ProposalError as e:
             raise HTTPException(409, str(e))
         return {'proposal': p,
-                'reactions': [{'key': r.key, 'name': r.name, 'dbId': s.key_to_db_id.get(r.key)} for r in s.draft.reactions],
+                'reactions': reaction_refs(s),
                 'nOpenIssues': sum(i.status == 'open' for i in s.issues)}
 
     @router.post('/sessions/{session_id}/proposals/{proposal_id}/reject')

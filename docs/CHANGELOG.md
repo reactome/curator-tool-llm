@@ -4,7 +4,23 @@ Changes to the assistant that drafts Reactome annotations from papers (curator-t
 the curator tool), newest first. Each release says what changes for curators, then, under **For administrators**, what
 to do when deploying it.
 
-## 2026-12-01 (next release)
+## Next release
+
+### Inferred human reactions are loaded and shown
+- **Loading**: checking a mouse (or other model-organism) reaction and loading it into staged instances now also loads
+  the human reaction inferred from it. Before, only the mouse reaction was loaded, and when every reaction was loaded
+  the pathway arrived without its human reactions.
+- **Reaction panel**: a model-organism reaction now has a section **"Human reaction inferred from it"**, with the
+  human reaction's name and everything loading creates for it (human proteins, complexes, sets), under "As Reactome
+  instances".
+- **Reaction list**: such reactions carry a small label, e.g. **"Mouse → human"**; its tooltip names the human
+  reaction.
+
+### For administrators
+- Deploy both curator-tool-llm and curator-tool-frontend: the front end needs the species and inferred reaction the
+  service now lists with each reaction (an older service simply shows neither).
+
+## 2026-12-01 (deployed 2026-12-01)
 
 Everything since the 2026-11-15 release.
 
@@ -82,7 +98,7 @@ look only at which proteins took part, so almost every reaction involving a comm
 - Results saved for replay mode before this release have neither sets nor conditions; run a paper again to get them.
 - Re-check an older annotation against Reactome with `POST /sessions/{id}/existing/check`.
 
-## 2026-11-15 (last deployed)
+## 2026-11-15
 
 - **Compartments from the paper**: each molecule is placed in a compartment only where a passage of the paper says
   so, and that passage is shown as the evidence. A molecule found in two places becomes two entities. A compartment
