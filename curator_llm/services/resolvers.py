@@ -209,15 +209,22 @@ class Resolver:
         if a.ref is None:
             self._note(f'{r.name}: GO function "{a.name or a.identifier}" is not an existing GO_MolecularFunction')
 
-    def resolve(self, draft: ReactomeDraft) -> List[str]:
+    def resolve(self, draft: ReactomeDraft, participants: Optional[set] = None,
+                reactions: Optional[set] = None) -> List[str]:
         """Every lookup is independent (one participant, one GO function, one publication), and each is a network
-        round trip, so they run `workers` at a time. Results and notes are applied in the original order."""
+        round trip, so they run `workers` at a time. Results and notes are applied in the original order.
+
+        `participants` / `reactions`: only these keys (an accepted edit: what it changed); the rest keep what an earlier
+        resolution found, flags and notes included. None: everything (a new draft). Re-resolving a whole draft is ~45
+        UniProt and Neo4j round trips on a 23-reaction paper, 13 s with cold caches, for an edit that touched one entity."""
         pmids = list(dict.fromkeys([m for r in draft.reactions for m in r.pmids] +
                                    (draft.pathway.pmids if draft.pathway else [])))
         pmids = [m for m in pmids if m not in draft.publications]
-        catalysts = [r for r in draft.reactions if r.catalyst and r.catalyst.activity]
+        catalysts = [r for r in draft.reactions if r.catalyst and r.catalyst.activity and
+                     (reactions is None or r.key in reactions or r.catalyst.activity.ref is None)]
+        todo = [p for k, p in draft.participants.items() if participants is None or k in participants]
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
-            parts = [pool.submit(self._task, self._resolve_participant, p) for p in draft.participants.values()]
+            parts = [pool.submit(self._task, self._resolve_participant, p) for p in todo]
             cats = [pool.submit(self._task, self._resolve_catalyst, r) for r in catalysts]
             pubs = [(m, pool.submit(self._task, self.publication, m)) for m in pmids]
             for f in parts + cats:

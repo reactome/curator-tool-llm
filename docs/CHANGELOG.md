@@ -16,6 +16,11 @@ to do when deploying it.
 - **Reaction list**: such reactions carry a small label, e.g. **"Mouse → human"**; its tooltip names the human
   reaction.
 
+### Accepting a suggested fix is faster
+Accepting a fix or an edit (for example, setting a compartment such as "plasma membrane") now looks up identifiers again
+only for what the fix changed, not for the whole annotation. On the 23-reaction mouse paper (PMID 24925320) this took
+about 14 seconds and now takes about 2.
+
 ### For administrators
 - Deploy both curator-tool-llm and curator-tool-frontend: the front end needs the species and inferred reaction the
   service now lists with each reaction (an older service simply shows neither).

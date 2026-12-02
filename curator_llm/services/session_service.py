@@ -1,10 +1,11 @@
 """Owns the life of an annotation session: start it (background job), edit it through proposals, and
 (re)emit instances and issues whenever the draft changes. All writes to the store go through here."""
 import functools
+import inspect
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Tuple
 
 from curator_llm.models.evidence import ClaimOrigin, Evidence, Verification
@@ -66,6 +67,15 @@ def _carry_over(previous: List[Issue], fresh: List[Issue], key: Callable[[Issue]
     for i in fresh:
         if key(i) in old:
             i.status, i.id = old[key(i)]
+
+
+def changed_keys(old, new) -> Tuple[set, set]:
+    """(participant keys, reaction keys) that an edit added or changed: what needs resolving again."""
+    def diff(a: dict, b: dict) -> set:
+        return {k for k, v in b.items() if k not in a or a[k] != v}
+    dump = lambda xs: {k: v.model_dump(mode='json') for k, v in xs}
+    return (diff(dump(old.participants.items()), dump(new.participants.items())),
+            diff(dump((r.key, r) for r in old.reactions), dump((r.key, r) for r in new.reactions)))
 
 
 class SessionService:
@@ -437,11 +447,17 @@ class SessionService:
         for r in new.reactions:
             if r.key in keys:
                 r.evidence_ids = list(dict.fromkeys(r.evidence_ids + ids))
+        old = s.draft
         s.draft, s.evidence = new, evidence.all()
         if self.resolver_factory:
             have = {(i.code, i.message) for i in s.issues}
             resolver = self.resolver_factory()
-            notes = resolver.resolve(s.draft)
+            # only what the edit changed is resolved again; the rest keeps what the last resolution found
+            participants, reactions = changed_keys(old, new)
+            if 'participants' in inspect.signature(resolver.resolve).parameters:
+                notes = resolver.resolve(s.draft, participants, reactions)
+            else:                                        # a resolver that always resolves everything
+                notes = resolver.resolve(s.draft)
             if hasattr(resolver, 'match_existing'):      # an edited entity, or a new set, may already be in Reactome
                 notes += resolver.match_existing(s.draft)
             s.issues += [i for i in iss.issues_from_notes('resolver', notes) if (i.code, i.message) not in have]
