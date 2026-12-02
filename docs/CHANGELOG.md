@@ -82,8 +82,9 @@ look only at which proteins took part, so almost every reaction involving a comm
 ### Good to know
 - The conditions sentence and cell types are visible in the exported instances ("As Reactome instances"); the reaction
   panel does not show the summation yet.
-- Annotations made before this release open as before, without the new information. To get the new comparison with
-  Reactome for one of them, run the existing-reaction check again.
+- Annotations made before this release open as before, without the new information. They keep their old notes about
+  existing Reactome reactions, except for a reaction you edit, which is compared again when you accept the edit (an
+  administrator can re-check a whole annotation, see below).
 
 ### For administrators
 - **No ws account is needed.** The assistant reads Reactome's comparison rules from curator-tool-ws with the login of
