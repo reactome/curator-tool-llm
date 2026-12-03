@@ -42,7 +42,9 @@ class QAResult(BaseModel):
 
 def _state(draft: ReactomeDraft, key: str):
     p = draft.participants[key]
-    mods = tuple(sorted((m.psi_mod, m.coordinate) for m in getattr(p, 'modifications', [])))
+    # a site may be unknown (coordinate None) next to a numbered one of the same kind: sort without comparing None
+    mods = tuple(sorted((m.psi_mod or '', m.coordinate is None, m.coordinate or 0)
+                        for m in getattr(p, 'modifications', [])))
     return (p.name.lower(), mods)
 
 

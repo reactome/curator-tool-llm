@@ -43,6 +43,17 @@ def test_a_sound_reaction_has_no_action_findings():
     assert fs == []
 
 
+def test_a_site_with_no_number_next_to_a_numbered_one_does_not_break_the_checks():
+    """PMID 24116031 stopped a 796-paper run: two phosphorylations, one without a residue number, could not be sorted."""
+    d = draft()
+    r = d.reactions[0]
+    two = [PHOS, ModifiedResidueSpec(psi_mod='MOD:00046', residue='S')]
+    d.participants['pub2'] = EwasSpec(key='pub2', name='UB', modifications=list(reversed(two)))
+    d.participants['pub'].modifications = two
+    r.inputs, r.outputs = ['pub'], ['pub2']
+    assert 'qa_no_change' in codes(rule_findings(d, r, {e.id: e for e in EV}))   # same sites, in another order
+
+
 def test_each_rule_fires():
     d = draft()
     r = d.reactions[0]

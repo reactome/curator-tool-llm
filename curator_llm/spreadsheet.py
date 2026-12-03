@@ -818,7 +818,7 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
         return 0
 
     from curator_llm.annotation_files import default_session_dir
-    from curator_llm.cli import COMPLETE, EMPTY, PARTIAL, annotate
+    from curator_llm.cli import COMPLETE, EMPTY, FAILED, PARTIAL, annotate, write_progress
     from curator_llm.ports.pipeline import PaperRef
     if pipeline is None:
         from curator_llm.wiring import build_pipeline, load_env
@@ -843,7 +843,14 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
     def run(job):
         name, ps = job
         refs = [PaperRef(pdf_path=p.pdf, label=os.path.basename(p.pdf)) if p.pdf else PaperRef(pmid=p.pmid) for p in ps]
-        state = annotate(name, refs, a.focus, out_dir, pipeline, say, a.force, qa_model=qa_model, owner=a.owner, store=store)
+        try:
+            state = annotate(name, refs, a.focus, out_dir, pipeline, say, a.force, qa_model=qa_model, owner=a.owner,
+                             store=store)
+        except Exception as e:              # a bug on one paper must not cancel the papers not yet started
+            import traceback
+            say(f'[{name}] FAILED: {type(e).__name__}: {e}\n{traceback.format_exc()}')
+            write_progress(out_dir, name, FAILED, [], f'{type(e).__name__}: {e}')
+            state = FAILED
         with lock:
             results[name] = state
             t = write_summary(os.path.join(out_dir, 'summary.tsv'), papers, name_of, out_dir, a.group_by)

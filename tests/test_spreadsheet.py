@@ -162,6 +162,32 @@ def test_the_whole_run_writes_annotations_and_a_summary_per_row(tmp_path, monkey
     assert sum('already done' in m for m in lines) == 3                     # a second run continues: nothing to redo
 
 
+def test_a_crash_on_one_paper_fails_that_paper_and_the_others_still_run(tmp_path, monkeypatch):
+    """A bug hit on one paper used to cancel every paper not yet started (63 of 796 on the MacPro)."""
+    import curator_llm.cli as cli
+    real = cli.annotate
+
+    def annotate(name, *args, **kw):
+        if name.startswith('001_'):
+            raise TypeError("'<' not supported between instances of 'int' and 'NoneType'")
+        return real(name, *args, **kw)
+    monkeypatch.setattr(cli, 'annotate', annotate)
+    monkeypatch.setenv('PMC_CACHE_DIR', 'restored-after-the-test')
+    sheet = folder(tmp_path)
+    lines = []
+    code = main([sheet, '--no-qa', '--rows', '1-4', '--jobs', '1'], pipeline=FakePipeline(),
+                fetcher=Fetcher(tmp_path / 'PMC'), say=lines.append)
+    out = tmp_path / 'annotations'
+    assert code == 1 and any(m.startswith('[001_pmid39478230] FAILED: TypeError') for m in lines)
+    assert os.path.isfile(out / '002_pmid33355179.annotation.json') and os.path.isfile(out / '004_pmid12345678.annotation.json')
+    rows = {r['row']: r for r in csv.DictReader(open(out / 'summary.tsv'), delimiter='\t')}
+    assert rows['1']['run'].startswith('failed') and rows['2']['run'] == 'complete'
+    monkeypatch.setattr(cli, 'annotate', real)                               # fixed: the next run redoes only that one
+    lines.clear()
+    main([sheet, '--no-qa', '--rows', '1-4'], pipeline=FakePipeline(), fetcher=Fetcher(tmp_path / 'PMC'), say=lines.append)
+    assert sum('already done' in m for m in lines) == 2 and any(m.startswith('[001_pmid39478230] annotating') for m in lines)
+
+
 def test_list_changes_nothing_and_a_bad_row_sets_the_exit_code(tmp_path, monkeypatch):
     monkeypatch.setenv('PMC_CACHE_DIR', 'restored-after-the-test')
     sheet = folder(tmp_path)
