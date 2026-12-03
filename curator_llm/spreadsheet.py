@@ -225,7 +225,9 @@ def download_pmc(papers: List[Paper], say: Callable[[str], None], fetcher=None) 
     todo = [p for p in papers if not p.pdf and p.pmid and not p.problem]
     if hasattr(fetcher, 'remember_pmcids'):        # the extraction then needs no NCBI lookup for these
         fetcher.remember_pmcids({p.pmid: p.pmcid for p in papers if p.pmid and p.pmcid})
-    missing = [p.pmid for p in todo if not p.pmcid]
+    # a PMID whose text is already in the PMC folder as <PMID>.xml (a publisher's full text, e.g. Elsevier's) has no
+    # PMCID to find: PMC has no text for it, and the extraction reads that file first
+    missing = [p.pmid for p in todo if not p.pmcid and not _has_local_text(fetcher.CACHE_DIR, p.pmid)]
     if missing:
         try:
             found = fetcher.resolve_pmcids(missing)
@@ -254,6 +256,14 @@ def download_pmc(papers: List[Paper], say: Callable[[str], None], fetcher=None) 
                 p.text = 'no full text in PMC (metadata only); add the PDF (PDF column)'
         if k % 10 == 0 or k == len(todo):
             say(f'[pmc] {k}/{len(todo)} papers checked')
+
+
+def _has_local_text(folder: str, pmid: str) -> bool:
+    path = os.path.join(folder, f'{pmid}.xml')
+    try:
+        return os.path.getsize(path) > 0 and '<body' in open(path, encoding='utf-8').read()
+    except OSError:
+        return False
 
 
 # ── a publisher's full text where PMC has none ───────────────────────────────
@@ -474,10 +484,17 @@ def write_to_download(path: str, papers: List[Paper]) -> None:
 
 
 # ── running the workflow ─────────────────────────────────────────────────────
-def jobs_of(papers: List[Paper], group_by: Optional[str]) -> List[tuple]:
-    """(annotation name, papers) in sheet order: one per paper, or one per value of the --group-by column."""
+def name_width(papers: List[Paper]) -> int:
+    """Digits of the row number in an annotation's name: from the whole sheet, so a name does not depend on which rows
+    a run picks (--rows, --where) and a later run of other rows finds the annotations an earlier one finished."""
+    return max(3, max((len(p.row) for p in papers), default=1))
+
+
+def jobs_of(papers: List[Paper], group_by: Optional[str], width: Optional[int] = None) -> List[tuple]:
+    """(annotation name, papers) in sheet order: one per paper, or one per value of the --group-by column. `width`:
+    name_width() of the whole sheet (default: of `papers`)."""
     if not group_by:
-        width = max(3, max((len(p.row) for p in papers), default=1))
+        width = width or name_width(papers)
         return [(f'{p.row.zfill(width)}_' + (f'pmid{p.pmid}' if p.pmid else re.sub(r'\W+', '_', os.path.splitext(p.source)[0])), [p])
                 for p in papers]
     groups: Dict[str, List[Paper]] = {}
@@ -738,6 +755,7 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
         where = parse_where(a.where, list(rows[0]) if rows else [])
         papers = plan(rows, sheet_dir, a.pdf_dir, a.pmid_column, a.pmcid_column, a.pdf_column, a.id_column,
                       a.group_by, a.title_column, a.doi_column)
+        width = name_width(papers)
         papers = select([p for p, r in zip(papers, rows) if row_matches(r, where)], a.rows)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile) as e:
         print(f'error: {e}', file=sys.stderr)
@@ -748,7 +766,7 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
         + (f', {len(bad)} cannot be annotated' if bad else ''))
     for p in bad:
         say(f'  row {p.row}: {p.problem}')
-    jobs = jobs_of([p for p in papers if not p.problem], None if a.hierarchy else a.group_by)
+    jobs = jobs_of([p for p in papers if not p.problem], None if a.hierarchy else a.group_by, width)
     if a.list:
         for name, ps in jobs:
             say(f'  {name}: ' + ', '.join((f'PDF {os.path.basename(p.pdf)}' if p.pdf else f'PMID {p.pmid}'
@@ -790,7 +808,7 @@ def main(argv: Optional[List[str]] = None, pipeline=None, qa_model=None, fetcher
     elif os.path.exists(todo_list):
         os.remove(todo_list)
     jobs = jobs_of([p for p in papers if not p.problem and (p.pdf or p.has_text)],
-                   None if a.hierarchy else a.group_by)
+                   None if a.hierarchy else a.group_by, width)
     os.makedirs(out_dir, exist_ok=True)
     name_of = {p.row: name for name, ps in jobs for p in ps}
     if a.reuse and not a.force:

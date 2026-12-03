@@ -4,7 +4,7 @@ import csv
 import os
 import zipfile
 
-from curator_llm.spreadsheet import Paper, download_pmc, jobs_of, main, plan, read_xlsx, select
+from curator_llm.spreadsheet import Paper, download_pmc, jobs_of, main, name_width, plan, read_xlsx, select
 from tests.test_cli import FakePipeline
 
 HEADER = ['#', 'Drug(s)', 'PDF File Name', 'PMID', 'PMCID']
@@ -108,6 +108,37 @@ def test_pmc_full_text_is_kept_in_its_folder_and_a_restricted_paper_is_explained
     assert papers[0].text == 'downloaded' and 'publisher does not allow' in papers[2].text and 'add the PDF' in papers[2].text
     download_pmc(papers, lambda m: None, f)
     assert papers[0].text == 'cached'
+
+
+def test_a_pmid_whose_text_is_already_in_the_pmc_folder_is_not_looked_up(tmp_path):
+    """A publisher's full text saved as <PMID>.xml (e.g. Elsevier's): PMC has no text for it, so asking NCBI for its
+    PMCID on every run is wasted (and NCBI answers such repeats with 403 now and then)."""
+    papers = plan(read_xlsx(folder(tmp_path)), str(tmp_path))
+    (tmp_path / 'PMC').mkdir()
+    (tmp_path / 'PMC' / '12345678.xml').write_text('<article><body><p>Elsevier text</p></body></article>')
+    f = Fetcher(tmp_path / 'PMC')
+    download_pmc(papers, lambda m: None, f)
+    assert f.resolved == [] and papers[3].pmcid is None
+    (tmp_path / 'PMC' / '12345678.xml').write_text('<article><front/></article>')    # no body: not text, asked again
+    download_pmc(papers, lambda m: None, f)
+    assert f.resolved == ['12345678']
+
+
+def test_annotation_names_take_their_width_from_the_whole_sheet_not_the_rows_picked(tmp_path, monkeypatch):
+    """--rows 5 on a sheet that goes to row 1000 must name the annotation 0005_..., as a run of every row does, so that
+    run finds it finished instead of annotating the paper again."""
+    path = tmp_path / 'corpus.csv'
+    with open(path, 'w', newline='') as fh:
+        w = csv.writer(fh)
+        w.writerow(['Rank', 'PMID', 'PMCID'])
+        w.writerows([['5', '39478230', 'PMC11618090'], ['1000', '30623427', 'PMC6436013']])
+    monkeypatch.setenv('PMC_CACHE_DIR', 'restored-after-the-test')
+    lines = []
+    assert main([str(path), '--list', '--id-column', 'Rank', '--rows', '5'], say=lines.append) == 0
+    assert any(m.startswith('  0005_pmid39478230') for m in lines) and not any('30623427' in m for m in lines)
+    papers = [Paper(row='5', pmid='1'), Paper(row='1000', pmid='2')]
+    assert name_width(papers) == 4 and name_width(papers[:1]) == 3
+    assert [n for n, _ in jobs_of(papers[:1], None, name_width(papers))][0].startswith('0005_')
 
 
 def test_the_whole_run_writes_annotations_and_a_summary_per_row(tmp_path, monkeypatch):
