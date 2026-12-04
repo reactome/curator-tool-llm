@@ -347,3 +347,60 @@ def test_the_cap_is_counted_when_it_leaves_candidates_unasked():
     assert run_across(a_paper + [miss], FakeJudge(), reconcile=False)[1]['capped'] == 0                 # the default (10) covers all 7
     hit = R('PMID:22222222', 'n3 y', ['Parkin', 'Ent3'], ['Parkin p'])
     assert run_across(a_paper + [hit], FakeJudge(), reconcile=False, max_candidates=5)[1]['capped'] == 0   # it matched: nothing was lost
+
+
+# ── reconcile in rounds (parallel_reconcile), for runs of hundreds of papers ─────────────────────────────────
+def _needs_reconcile():
+    """'alpha p2' asks only its best candidate ('beta', which shares Ent1) and starts a group of its own; only the
+    reconcile pass finds that it is the same as 'alpha p1'."""
+    return [R('PMID:11111111', 'beta p1', ['Parkin', 'Ent1'], ['Parkin p']),
+            R('PMID:11111111', 'alpha p1', ['Parkin'], ['Parkin p']),
+            R('PMID:22222222', 'alpha p2', ['Parkin', 'Ent1'], ['Parkin p'])]
+
+
+def test_reconcile_in_rounds_merges_what_the_serial_pass_merges_and_reports_progress():
+    serial, s_stats = run_across(_needs_reconcile(), FakeJudge(), max_candidates=1)
+    lines = []
+    with ThreadPoolExecutor(8) as pool:
+        rounds, r_stats = run_across(_needs_reconcile(), FakeJudge(), max_candidates=1, map_fn=pool.map,
+                                     parallel_reconcile=True, progress=lines.append)
+    assert sorted(g['members'] for g in serial) == sorted(g['members'] for g in rounds) == [[0], [1, 2]]
+    assert s_stats['reconciled'] == r_stats['reconciled'] == 1
+    assert any(m.startswith('papers 2/2') for m in lines)
+    assert 'reconcile round 1: 1 merge(s), 2 group(s) left' in lines and lines[-1] == 'reconcile round 2: nothing left to compare'
+
+
+def test_reconcile_in_rounds_gives_each_group_one_merge_a_round_until_none_merge():
+    from curator_llm.services.merge_support import _reconcile_in_rounds
+    groups = [{'rep': R(f'PMID:{p}', f'alpha {p}', ['Parkin'], ['Parkin p']), 'members': [p], 'papers': {f'PMID:{p}'},
+               'conf': None, 'sigs': set(), 'ver': 0} for p in range(4)]
+    stats = {'judged': 0, 'reconciled': 0, 'capped': 0}
+    lines = []
+    _reconcile_in_rounds(groups, stats, lambda a, b: True, lambda a, b: 0.0, FakeJudge(), combine, 10, map, lines.append)
+    assert len(groups) == 1 and sorted(groups[0]['members']) == [0, 1, 2, 3] and stats['reconciled'] == 3
+    assert [m for m in lines if 'merge(s)' in m] == ['reconcile round 1: 2 merge(s), 2 group(s) left',
+                                                     'reconcile round 2: 1 merge(s), 1 group(s) left']
+    assert lines[-1] == 'reconcile round 3: nothing left to compare'
+    assert stats['judged'] == 6 + 1                  # round 1 asks each pair once (not a->b and b->a), round 2 the new pair
+
+
+def test_reconcile_in_rounds_a_failed_call_is_not_a_merge():
+    groups, stats = run_across(_needs_reconcile(), FakeJudge(fail=True), max_candidates=1, parallel_reconcile=True)
+    assert len(groups) == 3 and stats['reconciled'] == 0
+
+
+def test_a_later_round_compares_only_groups_a_merge_changed_not_every_groups_next_candidates():
+    """Round 2 of the tier12 run asked 3,373 pairs after round 1 merged one: every group went `max_candidates` further
+    down its list. A pair of unchanged groups is asked once; only the merged group is compared again."""
+    from curator_llm.services.merge_support import _reconcile_in_rounds
+    names = ['alpha 0', 'alpha 1'] + [f'g{i} x' for i in range(2, 12)]
+    groups = [{'rep': R(f'PMID:{i}', n, ['Parkin'], ['Parkin p']), 'members': [i], 'papers': {f'PMID:{i}'},
+               'conf': None, 'sigs': set(), 'ver': 0} for i, n in enumerate(names)]
+    stats = {'judged': 0, 'reconciled': 0, 'capped': 0}
+    lines = []
+    pos = lambda r: int(r['source'].split(':')[1])
+    near = lambda a, b: -abs(pos(a) - pos(b))     # each group's best candidates are its neighbours in the list
+    _reconcile_in_rounds(groups, stats, lambda a, b: True, near, FakeJudge(), combine, 2, map, lines.append)
+    assert stats['reconciled'] == 1 and len(groups) == 11
+    asked = {int(m.split()[2].rstrip(':')): int(m.split('/')[1].split()[0]) for m in lines if 'pair(s) judged' in m}
+    assert asked[2] <= 2 * 2                      # the merged group's best two, and those that list it: not 11 groups x 2

@@ -13,6 +13,7 @@ listed under each of those papers' pathways (the judge's verdicts are cached, as
 Quotes, issues, QA results and the papers' text come along; the caller re-runs the automatic checks and suggestions.
 """
 import re
+import threading
 import time
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple
@@ -75,25 +76,55 @@ def as_record(d: ReactomeDraft, r: ReactionSpec, source: str) -> dict:
     return {'source': source, 'annotation_result': a}
 
 
+# From this many papers on, the merge runs in parallel: its reconcile pass in rounds of concurrent judge calls, and
+# the groups at the same time. The serial pass took 8+ hours on 535 papers (tier12, 2026-12-03).
+PARALLEL_FROM = 100
+
+
 def shared_reactions(d: ReactomeDraft, groups: Dict[str, List[Tuple[str, str]]], judge: Callable,
-                     map_fn: Callable = map, max_candidates: int = 10) -> Tuple[Dict[str, str], dict]:
+                     map_fn: Callable = map, max_candidates: int = 10, parallel: bool = False,
+                     say: Callable[[str], None] = lambda m: None) -> Tuple[Dict[str, str], dict]:
     """Within each group (name -> [(reaction key, paper source)]), which reactions are the same as one from another
-    paper. Returns ({reaction key -> the key it becomes}, stats)."""
+    paper. Returns ({reaction key -> the key it becomes}, stats). `parallel`: groups at the same time (their judge calls
+    still go through `map_fn`) and the reconcile pass in rounds (merge_across_papers' `parallel_reconcile`)."""
+    from concurrent.futures import ThreadPoolExecutor
     from curator_llm.services.dedup_prefilter import may_be_duplicates
     from curator_llm.services.merge_support import TfidfSimilarity, merge_across_papers
     by_key = {r.key: r for r in d.reactions}
     alias: Dict[str, str] = {}
     total = {'judged': 0, 'merged': 0, 'groups': 0}
-    for _, members in groups.items():
+    work = []
+    for name, members in groups.items():
         records = [dict(as_record(d, by_key[k], src), key=k) for k, src in members if k in by_key]
-        if len({x['source'] for x in records}) < 2:
-            continue
+        if len({x['source'] for x in records}) >= 2:
+            work.append((name, records))
+
+    lock = threading.Lock()
+
+    def tell(message):                                   # groups run at the same time: one whole line at a time
+        with lock:
+            say(message)
+
+    def one(item):
+        name, records = item
         sim = TfidfSimilarity([x['annotation_result'] for x in records])
+        label = name or '(none)'
         found, stats = merge_across_papers(
             records, prefilter=lambda a, b: may_be_duplicates(a['annotation_result'], b['annotation_result']),
             similar=lambda a, b: sim(a['annotation_result'], b['annotation_result']),
             judge=lambda a, b: judge(a['annotation_result'], b['annotation_result']),
-            combine=lambda rep, r: rep, max_candidates=max_candidates, map_fn=map_fn)
+            combine=lambda rep, r: rep, max_candidates=max_candidates, map_fn=map_fn,
+            parallel_reconcile=parallel, progress=lambda m: tell(f'[combine] {label}: {m}'))
+        tell(f'[combine] {label}: done, {stats["judged"]} pair(s) judged, {stats["merged"] + stats["reconciled"]} merge(s)')
+        return records, found, stats
+
+    if parallel and len(work) > 1:
+        # the group threads only wait on map_fn (a pool of their own would deadlock if they ran inside it)
+        with ThreadPoolExecutor(max_workers=min(4, len(work))) as groups_pool:
+            results = list(groups_pool.map(one, work))
+    else:
+        results = [one(item) for item in work]
+    for records, found, stats in results:                # in group order, so the result does not depend on timing
         total['judged'] += stats['judged']
         for g in found:
             keys = [records[i]['key'] for i in g['members']]
@@ -184,7 +215,11 @@ def combine(parts: List[Part], title: str, owner: str, judge: Optional[Callable]
         groups: Dict[str, List[Tuple[str, str]]] = {}
         for part, keys, main in paper_reactions:
             groups.setdefault(part.group, []).extend((k, main) for k in keys)
-        alias, stats = shared_reactions(d, groups, judge, map_fn)
+        n_papers = len({main for _, _, main in paper_reactions})
+        parallel = n_papers > PARALLEL_FROM
+        say(f'[combine] {n_papers} paper(s) in {len(groups)} group(s)'
+            + (f'; more than {PARALLEL_FROM} papers: merging in parallel' if parallel else ''))
+        alias, stats = shared_reactions(d, groups, judge, map_fn, parallel=parallel, say=say)
         say(f'[combine] {stats["judged"]} pair(s) judged; {stats["merged"]} reaction(s) folded into {stats["groups"]} '
             f'shared reaction(s)')
     if alias:

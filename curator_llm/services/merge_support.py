@@ -199,7 +199,9 @@ def merge_across_papers(records: Sequence[dict], *,
                         signature: Optional[Callable[[dict], object]] = None,
                         max_candidates: int = 10,
                         reconcile: bool = True,
-                        map_fn: Callable = map) -> Tuple[List[dict], Dict[str, int]]:
+                        map_fn: Callable = map,
+                        parallel_reconcile: bool = False,
+                        progress: Optional[Callable[[str], None]] = None) -> Tuple[List[dict], Dict[str, int]]:
     """Merge reactions that were already merged within each paper into reactions that may cite several papers.
 
     1. Papers are added one at a time, in the order they first appear in `records`. A reaction of the new paper is
@@ -216,7 +218,13 @@ def merge_across_papers(records: Sequence[dict], *,
     3. `reconcile`: groups never get re-compared in step 1, so the same reaction can end up in two groups (it arrived
        before either group could see the other). Finally the groups are compared with each other, the same way
        (candidates only from papers the two groups do not share, best first, at most `max_candidates`), until no two merge.
-       Groups are far fewer than reactions, so this is cheap.
+       Groups are far fewer than reactions, so this is cheap for a few papers. One judge call at a time, though: on
+       hundreds of papers (a 2,459-reaction group) it ran for many hours. `parallel_reconcile` does it in rounds instead:
+       every group's untried best candidates are judged at once (`map_fn`), then the "same" verdicts are applied most
+       sure first, a group taking part in at most one merge per round (the next round compares the merged groups, as the
+       serial pass would after each merge), until a round merges nothing. It asks a group's candidates without stopping
+       at the first "same", so it may ask a few more pairs; on large runs nearly every verdict is "different" anyway.
+    `progress(message)`: a line now and then (papers done, judge calls, merges), for runs that take hours.
 
     Returns (groups, stats); a group is {'rep': merged record, 'members': record indices, 'papers': set of sources,
     'conf': weakest cross-paper verdict confidence or None}."""
@@ -226,7 +234,12 @@ def merge_across_papers(records: Sequence[dict], *,
 
     stats = {'judged': 0, 'merged': 0, 'candidates': 0, 'exact': 0, 'reconciled': 0, 'capped': 0}
     groups: List[dict] = []
-    for paper in dict.fromkeys(first_source(r) for r in records):
+    papers = list(dict.fromkeys(first_source(r) for r in records))
+    every = max(1, len(papers) // 10)
+    for n_paper, paper in enumerate(papers, 1):
+        if progress and (n_paper % every == 0 or n_paper == len(papers)):
+            progress(f'papers {n_paper}/{len(papers)}: {stats["judged"]} judged, {stats["merged"]} merged, '
+                     f'{len(groups)} group(s)')
         idxs = [i for i, r in enumerate(records) if first_source(r) == paper]
         snapshot = list(groups)
 
@@ -278,7 +291,9 @@ def merge_across_papers(records: Sequence[dict], *,
             else:
                 groups.append({'rep': r, 'members': [i], 'papers': set(record_sources(r)), 'conf': None, 'sigs': sig, 'ver': 0})
 
-    if reconcile:
+    if reconcile and parallel_reconcile:
+        _reconcile_in_rounds(groups, stats, prefilter, similar, judge, combine, max_candidates, map_fn, progress)
+    elif reconcile:
         tried = set()                                    # (group, its version) pairs already judged: a changed group is new again
         merged_any = True
         while merged_any:
@@ -313,6 +328,80 @@ def merge_across_papers(records: Sequence[dict], *,
                     break
     return groups, stats
 
+
+def _merge_group(a: dict, b: dict, conf: Optional[float], combine: Callable[[dict, dict], dict]) -> None:
+    """Group `b` is the same reaction as group `a`: `a` takes it in."""
+    a['rep'] = combine(a['rep'], b['rep'])
+    a['members'] += b['members']
+    a['papers'] |= b['papers']
+    a['sigs'] |= b['sigs']
+    parts = [x for x in (a['conf'], b['conf'], conf) if x is not None]
+    a['conf'] = min(parts) if parts else None
+    a['ver'] += 1
+
+
+def _reconcile_in_rounds(groups: List[dict], stats: Dict[str, int], prefilter, similar, judge, combine,
+                         max_candidates: int, map_fn: Callable, progress: Optional[Callable[[str], None]],
+                         chunk: int = 400) -> None:
+    """merge_across_papers' reconcile step, many judge calls at a time (see `parallel_reconcile` there)."""
+    tried = set()                                        # (group, its version) pairs already judged: a changed group is new again
+    pair_key = lambda a, b: frozenset(((id(a), a['ver']), (id(b), b['ver'])))
+    rnd = 0
+    while True:
+        rnd += 1
+        pairs, asked, capped = [], set(), {}
+        for a in groups:
+            # a's best candidates now, of which only the pairs not judged yet are asked: a pair of unchanged groups is
+            # asked once, so later rounds only compare groups a merge changed. (Leaving judged pairs out BEFORE taking
+            # the best would go `max_candidates` further down every group's list each round: thousands of calls a
+            # round on a 2,000-group drug group, nearly all "different".)
+            cands = [b for b in groups if b is not a and not (a['papers'] & b['papers']) and prefilter(a['rep'], b['rep'])]
+            cands.sort(key=lambda b: -similar(a['rep'], b['rep']))
+            capped[id(a)] = len(cands) > max_candidates
+            for b in cands[:max_candidates]:
+                k = pair_key(a, b)
+                if k not in tried and k not in asked:    # b may list a among its own candidates: one call for the pair
+                    asked.add(k)
+                    pairs.append((a, b))
+        if not pairs:
+            if progress:
+                progress(f'reconcile round {rnd}: nothing left to compare')
+            return
+        tried |= asked
+
+        def ask(pair):
+            try:
+                return judge(pair[0]['rep'], pair[1]['rep'])
+            except Exception:                            # one failed call must not stop the rest: not a merge
+                return False, None
+        verdicts = []
+        for start in range(0, len(pairs), chunk):
+            verdicts += list(map_fn(ask, pairs[start:start + chunk]))
+            if progress:
+                progress(f'reconcile round {rnd}: {len(verdicts)}/{len(pairs)} pair(s) judged, '
+                         f'{sum(1 for v in verdicts if v[0])} same')
+        stats['judged'] += len(pairs)
+        matched = set()
+        for (a, b), (same, _) in zip(pairs, verdicts):
+            if same:
+                matched |= {id(a), id(b)}
+        stats['capped'] += sum(1 for g in groups if capped.get(id(g)) and id(g) not in matched)
+        touched, gone, merged = set(), set(), 0
+        order = sorted(range(len(pairs)), key=lambda i: -(verdicts[i][1] or 0.0))     # most sure first; ties keep order
+        for i in order:
+            (a, b), (same, conf) = pairs[i], verdicts[i]
+            if not same or id(a) in touched or id(b) in touched or a['papers'] & b['papers']:
+                continue
+            _merge_group(a, b, conf, combine)
+            touched |= {id(a), id(b)}
+            gone.add(id(b))
+            merged += 1
+        groups[:] = [g for g in groups if id(g) not in gone]
+        stats['reconciled'] += merged
+        if progress:
+            progress(f'reconcile round {rnd}: {merged} merge(s), {len(groups)} group(s) left')
+        if not merged:
+            return
 
 
 # ── the duplicate judge's brief and rules (moved from run_merge.py, which runs on import; text unchanged, so the

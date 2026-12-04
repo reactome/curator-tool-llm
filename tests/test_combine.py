@@ -72,6 +72,46 @@ def test_a_hierarchy_of_top_group_and_paper_pathways_with_a_shared_reaction():
     assert [p.source for p in s.papers] == ['PMID:111', 'PMID:222', 'PMID:333'] and len(s.paper_texts) == 3
 
 
+def test_more_than_PARALLEL_FROM_papers_merge_in_parallel_with_the_same_result(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    import curator_llm.services.combine as cmb
+    serial = combine(parts(), 'AML drug response', 'wgm', judge=judge)
+    monkeypatch.setattr(cmb, 'PARALLEL_FROM', 2)                           # 3 papers: more than 2
+    lines = []
+    with ThreadPoolExecutor(8) as pool:
+        par = combine(parts(), 'AML drug response', 'wgm', judge=judge, map_fn=pool.map, say=lines.append)
+    assert [r.key for r in par.draft.reactions] == [r.key for r in serial.draft.reactions]
+    assert par.draft.pathway.model_dump() == serial.draft.pathway.model_dump()
+    assert any('merging in parallel' in m for m in lines) and any(m.startswith('[combine] GIL: done') for m in lines)
+    assert any(m.startswith('[combine] GIL: reconcile round 1') for m in lines)
+
+
+def test_a_rerun_with_every_verdict_cached_makes_no_model_call(tmp_path, monkeypatch):
+    """Stopping a long merge and starting it again (with a faster merge) pays only for pairs never judged."""
+    import curator_llm.services.combine as cmb
+    from types import SimpleNamespace
+    from curator_llm.services.merge_support import VerdictCache, make_judge
+
+    class Client:
+        def __init__(self):
+            self.calls, self.messages = 0, self
+
+        def create(self, **kw):
+            self.calls += 1
+            prompt = ''.join(b['text'] for b in kw['messages'][0]['content'])
+            same = prompt.split('Reaction A:')[1].count('phosphorylates') >= 2
+            return SimpleNamespace(usage=None, content=[SimpleNamespace(
+                type='text', text=json.dumps({'same': same, 'confidence': 0.95}))])
+    monkeypatch.setattr(cmb, 'PARALLEL_FROM', 2)
+    path = str(tmp_path / 'judge.jsonl')
+    first = Client()
+    s1 = combine(parts(), 'top', 'wgm', judge=make_judge(first, {'model': 'm'}, VerdictCache(path)))
+    again = Client()
+    s2 = combine(parts(), 'top', 'wgm', judge=make_judge(again, {'model': 'm'}, VerdictCache(path)))
+    assert first.calls > 0 and again.calls == 0
+    assert [r.key for r in s1.draft.reactions] == [r.key for r in s2.draft.reactions] and len(s2.draft.reactions) == 3
+
+
 def test_without_a_judge_each_paper_keeps_its_copy_and_without_groups_papers_sit_under_the_top():
     ps = parts()
     s = combine(ps, 'top', 'wgm')
